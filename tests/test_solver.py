@@ -65,6 +65,26 @@ class ProjectionTest(unittest.TestCase):
         self.assertLess(float(speed.max()), 3.0)
 
 
+class WallFrictionTest(unittest.TestCase):
+    """固体壁面要对流体施加粘性剪切：两块平板夹出的通道里，均匀来流应发展成
+    中间快、近壁慢的 Poiseuille 型剖面（充分发展时中心速度 = 1.5 倍平均速度）。
+    只检查"固体内 u=0"发现不了这个问题：粘性步若对固体邻点取 Neumann，
+    出口剖面会一直是平的。"""
+
+    def test_channel_walls_slow_down_the_flow(self):
+        nx, ny = 120, 24
+        solid = np.zeros((ny, nx), dtype=bool)
+        solid[:2, :] = True
+        solid[-2:, :] = True
+        f = Fluid(nx, ny, solid=solid, dt=1.0, nu=0.5, iters=40, vorticity_gain=0.0)
+        for _ in range(400):
+            f.step()
+        prof = f.u[2:-2, 90]
+        centre, wall = float(prof[prof.size // 2]), float(prof[0])
+        self.assertGreater(centre, 1.25)
+        self.assertLess(wall, 0.5)
+
+
 class InterpolationTest(unittest.TestCase):
     def test_bilinear_is_exact_on_linear_field(self):
         ny, nx = 12, 16

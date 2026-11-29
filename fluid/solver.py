@@ -84,14 +84,19 @@ class Fluid:
         qp[-1, -1] = q[-1, -1]
         return qp
 
-    def _neighbors(self, q):
-        """四个邻点取值；固体邻点与域外都替换为 q 本身，即零梯度(Neumann)。"""
+    def _neighbors(self, q, wall=None):
+        """四个邻点取值；域外替换为 q 本身，即零梯度(Neumann)。
+
+        固体邻点：wall=None 时也替换为 q 本身(Neumann，压力用，物面 ∂p/∂n=0)；
+        给定 wall 时取该常数(Dirichlet，速度用，wall=0 即物面无滑移)。
+        """
         qp = self._pad(q)
         sp = self._pad(self.solid)
-        l = np.where(sp[1:-1, :-2], q, qp[1:-1, :-2])
-        r = np.where(sp[1:-1, 2:], q, qp[1:-1, 2:])
-        u = np.where(sp[:-2, 1:-1], q, qp[:-2, 1:-1])
-        d = np.where(sp[2:, 1:-1], q, qp[2:, 1:-1])
+        fill = q if wall is None else wall
+        l = np.where(sp[1:-1, :-2], fill, qp[1:-1, :-2])
+        r = np.where(sp[1:-1, 2:], fill, qp[1:-1, 2:])
+        u = np.where(sp[:-2, 1:-1], fill, qp[:-2, 1:-1])
+        d = np.where(sp[2:, 1:-1], fill, qp[2:, 1:-1])
         return l, r, u, d
 
     def _apply_bc(self):
@@ -120,7 +125,12 @@ class Fluid:
         self.v = bilinear(v0, xs, ys)
 
     def _diffuse(self):
-        """粘性项解 (I - nu*dt*Lap) w = w* 的 Jacobi 迭代。"""
+        """粘性项解 (I - nu*dt*Lap) w = w* 的 Jacobi 迭代。
+
+        固体邻点按 w=0 代入(Dirichlet)，这才是无滑移：物面对流体有粘性剪切。
+        若像压力那样取 Neumann，粘性项在物面处为零，平行于来流的壁面不产生
+        任何摩擦(等于自由滑移)，Re 也就基本管不到边界层。
+        """
         if self.nu <= 0.0:
             return
         a = self.nu * self.dt
@@ -129,7 +139,7 @@ class Fluid:
             w = getattr(self, name)
             rhs = w.copy()
             for _ in range(n):
-                l, r, u, d = self._neighbors(w)
+                l, r, u, d = self._neighbors(w, wall=0.0)
                 w = (rhs + a * (l + r + u + d)) / (1.0 + 4.0 * a)
             w[self.solid] = 0.0
             setattr(self, name, w)

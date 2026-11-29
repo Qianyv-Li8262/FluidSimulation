@@ -127,11 +127,12 @@
           for (let i = 0; i < nx; i++) {
             const k = j * nx + i;
             if (solid[k]) continue;
+            // 固体邻点按 0 计入(Dirichlet 无滑移)；域外邻点跳过(Neumann)
             let sum = 0, cnt = 0;
-            if (i > 0 && !solid[k - 1]) { sum += f[k - 1]; cnt++; }
-            if (i < nx - 1 && !solid[k + 1]) { sum += f[k + 1]; cnt++; }
-            if (j > 0 && !solid[k - nx]) { sum += f[k - nx]; cnt++; }
-            if (j < ny - 1 && !solid[k + nx]) { sum += f[k + nx]; cnt++; }
+            if (i > 0) { if (!solid[k - 1]) sum += f[k - 1]; cnt++; }
+            if (i < nx - 1) { if (!solid[k + 1]) sum += f[k + 1]; cnt++; }
+            if (j > 0) { if (!solid[k - nx]) sum += f[k - nx]; cnt++; }
+            if (j < ny - 1) { if (!solid[k + nx]) sum += f[k + nx]; cnt++; }
             f[k] = (rhs[k] + a * sum) / (1 + a * cnt);
           }
         }
