@@ -75,6 +75,25 @@ py fluid/run_sim.py --image outline.png --invert
 
 回放页只是播放器，改参数必须重跑 `run_sim.py`；交互页能自己算，但精度和画质不如 Python 版。
 
+### CUDA 后端
+
+安装 CUDA Toolkit、兼容的 C++ 编译器和 CMake 3.24 或更新版本。在 Windows 上用加载了 x64 Native Tools 环境的 PowerShell 构建，CUDA 架构 `120` 对应 RTX 50 系列。
+
+```powershell
+$pybind = python -m pybind11 --cmakedir
+cmake -S kernels -B build/cuda -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_CONFIGURATION=Release -DCMAKE_CUDA_ARCHITECTURES=120 "-Dpybind11_DIR=$pybind" "-DPython_EXECUTABLE=$((Get-Command python).Source)"
+cmake --build build/cuda
+python fluid/run_sim.py --backend cuda --pressure-halo 3 --steps 12
+```
+
+Linux 下可省略 `-G "NMake Makefiles"`，按显卡填写 CUDA 架构。扩展通过 pybind11 接入。
+
+该后端把平流、扩散、涡度约束、边界处理和压力投影录进一个 CUDA Graph。速度、压力和工作区跨步留在显存。压力 Jacobi 默认每个 block 输出一个 32×8 tile。核心与 halo 按行展平后分给线程，用 shared memory 中的双缓冲推进多轮。`--cuda-pressure-tile-rows 4|8|16|32` 可以调整核心 tile 的高度。CUDA 支持固定 `--iters 1–60` 和 `--pressure-halo 1–16`，默认深度为 3。`--pressure-tol` 仍由 CPU C++ 后端提供。
+
+CUDA 涡度约束的归一化保护项取 `max(1e-12, 8 * eps_fp32 * abs(u_inf))`，减弱低于单精度分辨率的梯度。Graph 在构造求解器时固定网格和物理参数。
+
+Python 接口 `fluid.cuda_solver.CudaFluid.step()` 异步提交一步。`synchronize()` 等待队列完成，`snapshot()` 返回 FP32 的 `u/v/p` 主机副本。回放时在 GPU 上计算涡度降采样和 RK2 中点速度，在 CPU 上管理示踪粒子轨迹。
+
 ## 功能展示
 
 **交互实验台**（`web/index.html`）：默认圆柱工况实时计算，右侧面板同步给出散度、
@@ -273,14 +292,18 @@ value = lo + (t + 1)/2 · (hi - lo)  # 区间记在 meta.path_ranges / meta.wmax
 | `--re` | 300 | 雷诺数 |
 | `--dt` | 1.0 | 时间步长，CFL = u∞·dt/h |
 | `--iters` | 60 | 压力 Poisson 迭代数 |
+| `--backend` | cpu | Python 求解后端，可选 `cuda`（FP32） |
 | `--omega` | 1.0 | 超松弛因子；本实现里固体邻点已等效欠松弛，取 >1 会发散 |
 | `--vcg` | 0.08 | 涡度约束强度（每步速度增量占 u∞ 的比例） |
 | `--settle-transits` | 2.5 | 稳态等待几个流场穿越时间 |
-| `--periods` | 4.0 | 记录几个涡脱周期 |
+| `--periods` | 4.0 | 未指定 `--steps` 时，按几个估算脱涡周期录制 |
+| `--steps` | — | 录制阶段的物理步数，覆盖 `--periods`，不含预热。不能与 `--steady` 同用 |
 | `--record-every` | 2 | 每隔几步存一个轨迹点（2 让播放器能插值到 60 fps） |
 | `--frame-every` | 6 | 每隔几步存一张涡度场 |
 | `--sub` | 4 | 涡度场导出降采样倍数 |
 | `--steady` | — | 只跑到近定常，低 Re（< 40，不脱落）时用 |
+
+例如 `py fluid/run_sim.py --size 50 --steps 3640` 会在预热后录制 3640 步。轨迹和涡度场按原采样间隔保存，录制短于任一采样间隔时，该项在最后一步采一次。
 
 ## 课程知识与核心设计
 

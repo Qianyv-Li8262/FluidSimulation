@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
+fluid/_fluid_cuda*.so
 # 忽略构建目录
 build/
 
