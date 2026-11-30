@@ -19,7 +19,8 @@
 | `web/model-import.js` | 浏览器端 STL/OBJ/图片解析与投影栅格化 |
 | `web/index.html` | **交互实验台**：拖拽障碍物、导入模型、调流体参数、实时诊断、导出 PNG / Python 命令 |
 | `web/replay.html` | 回放器：只读 Python 算好的结果，不做物理计算（数值最准，画质最好） |
-| `web/flow_data.js` | 导出结果（已提交，克隆仓库后直接打开页面就能看到） |
+| `web/flow_demo.js` | 随仓库提交的示例回放，克隆后可直接播放 |
+| `web/flow_data.js` | 本地生成的回放数据，优先播放，由 Git 忽略 |
 | `models/airfoil.stl` | 示例模型（NACA 0012 薄翼），试 `--stl` 用 |
 | `tools/make_airfoil.py` | 重新生成示例翼型的脚本（含几何参数说明） |
 | `tests/` | 自动测试：投影面积、掩膜编码、求解器散度、St 估计、数据编码 |
@@ -420,7 +421,7 @@ Strouhal 数和速度峰值都落在理论值附近，说明求解器行为是�
 Pages 的分支源只允许根目录或 `/docs` 两个位置，`/web` 这类子目录选不到。
 所以根目录放了一个 `index.html`，只做一件事：跳到 `web/index.html`。
 页面本身都在 `web/` 里，全部相对路径引用，本地 `file://` 和线上 `https://` 都能跑。
-回放页的数据 `flow_data.js` 已随仓库提交，克隆后不用重跑 Python 就能看到结果。
+回放页优先播放本地生成的 `flow_data.js`。首次克隆或静态部署时，页面会自动载入仓库附带的 `flow_demo.js`。
 
 ## 来源与 AI 使用声明
 

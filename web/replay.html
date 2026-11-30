@@ -101,7 +101,15 @@
 
 <script src="flow_data.js"></script>
 <script>
-(function () {
+(async function () {
+  if (!window.FLOW_DATA?.meta) {
+    await new Promise(resolve => {
+      const demo = document.createElement('script');
+      demo.onload = demo.onerror = resolve;
+      demo.src = 'flow_demo.js';
+      document.head.appendChild(demo);
+    });
+  }
   const D = window.FLOW_DATA;
   const stage = document.getElementById('stage');
   if (!D || !D.meta) {
