@@ -1,6 +1,8 @@
 __pycache__/
 *.pyc
 *.pyo
+# 忽略构建目录
+build/
 
 # run_sim.py 每次重算都会覆盖，且与 web/flow_data.js 内容重复
 data/

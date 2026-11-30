@@ -96,6 +96,16 @@ def parse_args():
     w.add_argument("--dt", type=float, default=1.0,
                    help="时间步长；取 CFL=u_inf*dt/h≈1 时半拉格朗日的数值粘性最小")
     w.add_argument("--iters", type=int, default=60, help="压力 Poisson 的迭代数")
+    w.add_argument("--pressure-kernel", choices=["numpy", "auto", "scalar", "avx2", "rolling"],
+                   help="压力投影内核。auto 优先使用 C++，不可用时回退到 NumPy")
+    w.add_argument("--cpu-stages", choices=["pressure", "diffusion", "step"], default="pressure",
+                   help="C++ 范围：压力，扩散加压力，或者完整物理步")
+    w.add_argument("--threads", type=int, default=1, help="完整 C++ 步进的 OpenMP 线程数")
+    w.add_argument("--tile-rows", type=int, default=8, help="每个 OpenMP tile 的行数")
+    w.add_argument("--schedule", choices=["dynamic", "pinned-dynamic", "static", "weighted"],
+                   default="dynamic", help="完整 C++ 物理步的 OpenMP 调度方式")
+    w.add_argument("--pressure-tol", type=float, default=None,
+                   help="C++ 后端的压力 Poisson 残差无穷范数阈值")
     w.add_argument("--omega", type=float, default=1.0,
                    help="逐次超松弛因子；本实现里固体邻点已等效欠松弛，取 >1 会发散")
     w.add_argument("--vcg", type=float, default=0.08,
@@ -110,7 +120,55 @@ def parse_args():
     w.add_argument("--tracers", type=int, default=170)
     w.add_argument("--seed", type=int, default=7)
     w.add_argument("--steady", action="store_true", help="只跑到近定常，低 Re 时用")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.pressure_kernel is None:
+        args.pressure_kernel = "numpy" if args.cpu_stages == "pressure" else "auto"
+    if args.pressure_kernel == "numpy" and args.cpu_stages != "pressure":
+        p.error("--cpu-stages diffusion/step 需要 C++ 压力内核")
+    if args.threads < 1 or args.tile_rows < 1:
+        p.error("--threads 和 --tile-rows 必须是正整数")
+    if args.cpu_stages != "step" and (args.threads != 1 or args.schedule != "dynamic"):
+        p.error("多线程和绑核调度需要 --cpu-stages step")
+    if args.pressure_kernel == "numpy" and args.pressure_tol is not None:
+        p.error("--pressure-tol 需要 C++ 压力后端")
+    if args.pressure_kernel not in ("numpy", "auto") and not 1 <= args.iters <= 60:
+        p.error("C++ 压力后端的 --iters 范围为 1–60")
+    if args.pressure_tol is not None and (not np.isfinite(args.pressure_tol) or args.pressure_tol < 0):
+        p.error("--pressure-tol 必须是非负有限数")
+    if min(args.record_every, args.frame_every, args.sub) < 1:
+        p.error("--record-every、--frame-every 和 --sub 必须是正整数")
+    return args
+
+
+def select_backend(args):
+    if args.pressure_kernel == "numpy":
+        return Fluid, {}
+    automatic = args.pressure_kernel == "auto"
+    if automatic and not 1 <= args.iters <= 60:
+        print("C++ 后端支持 1–60 轮，此次使用 NumPy 按 --iters 固定迭代。", file=sys.stderr)
+        args.pressure_kernel = "numpy"
+        return Fluid, {}
+    try:
+        from cpu_solver import CpuDiffusionFluid, CpuPressureFluid, CpuStepFluid
+    except ImportError as exc:
+        if not automatic:
+            sys.exit(f"无法加载 CPU 扩展 ({exc})。可构建扩展或使用 --pressure-kernel auto。")
+        note = "，按 --iters 固定迭代" if args.pressure_tol is not None else ""
+        print(f"CPU 扩展不可用 ({exc})，使用 NumPy{note}。", file=sys.stderr)
+        args.pressure_kernel = "numpy"
+        return Fluid, {}
+    if args.schedule != "dynamic" and sys.platform != "win32":
+        if not automatic:
+            sys.exit("绑核调度需要 Windows。此平台可使用 --schedule dynamic。")
+        print("此平台未提供绑核后端，使用 OpenMP 动态调度。", file=sys.stderr)
+        args.schedule = "dynamic"
+    if automatic:
+        args.pressure_kernel = "rolling"
+    solver = {"pressure": CpuPressureFluid, "diffusion": CpuDiffusionFluid, "step": CpuStepFluid}[args.cpu_stages]
+    options = {"pressure_kernel": args.pressure_kernel, "pressure_tol": args.pressure_tol}
+    if args.cpu_stages == "step":
+        options.update(threads=args.threads, tile_rows=args.tile_rows, schedule=args.schedule)
+    return solver, options
 
 
 def main():
@@ -138,9 +196,9 @@ def main():
     if a.dt * a.u > 1.0:
         print("warning: CFL = u_inf*dt/h = %.2f > 1，半拉格朗日仍稳定但更耗散" % (a.dt * a.u))
 
-    f = Fluid(a.nx, a.ny, solid=solid, u_inf=a.u, dt=a.dt, nu=nu,
-              iters=a.iters, vorticity_gain=a.vcg, omega=a.omega)
-    rng = np.random.default_rng(a.seed)
+    solver_class, pressure_options = select_backend(a)
+    f = solver_class(a.nx, a.ny, solid=solid, u_inf=a.u, dt=a.dt, nu=nu,
+                     iters=a.iters, vorticity_gain=a.vcg, omega=a.omega, **pressure_options)
     t_period = D / (ST_GUESS * a.u)
     transit_steps = a.nx / (a.u * a.dt)
     settle = max(50, int(round(a.settle_transits * transit_steps)))
@@ -148,34 +206,55 @@ def main():
     print("grid %dx%d  solid_cells=%d  D=%.1f  Re=%.0f  nu=%.5f  dt=%.2f  iters=%d  omega=%.2f%s"
           % (a.nx, a.ny, int(solid.sum()), D, a.re, nu, a.dt, a.iters, a.omega,
              "  model=%s(%s)" % (os.path.basename(model[1]), a.axis) if model else ""))
-    clock = time.time()
     for k in range(settle):
         f.step()
-        if (k + 1) % max(1, settle // 6) == 0:
+        if k + 1 == settle or (k + 1) % max(1, settle // 6) == 0:
             print("  settling %5d/%d  t=%7.1f  div_rms %.2e -> %.2e"
                   % (k + 1, settle, f.time, f.div_rms[0], f.div_rms[1]), flush=True)
 
     ticks = 1 if a.steady else max(8, int(round(a.periods * t_period / (a.dt * a.record_every))))
-    tr = TracerSet(f, count=a.tracers, max_points=ticks + 4, fill=True, rng=rng)
     probe_x = int(min(a.nx - 2, cx + 4.0 * D))
     probe_dt = a.record_every * a.dt
-    frames, probe = [], []
     total = ticks * a.record_every
+    make_recorder = getattr(f, 'make_tracer_recorder', None)
+    recorder = (make_recorder(a.tracers, ticks + 4, a.record_every, a.frame_every, a.sub, probe_x, cy, a.seed)
+                if make_recorder is not None else None)
+    if recorder is None:
+        tr = TracerSet(f, count=a.tracers, max_points=ticks + 4, fill=True, rng=np.random.default_rng(a.seed))
+        frames, probe = [], []
+    recording_start = time.perf_counter()
+    previous_time, previous_step = recording_start, 0
+    progress_every = max(1, (total + 19) // 20)
+    print(f"  recording 0/{total}  recorder={'C++' if recorder is not None else 'Python/NumPy'}", flush=True)
     tick = 0
-    for k in range(total):
-        f.step()
-        hit = (k + 1) % a.record_every == 0
-        if hit:
-            tick += 1
-            probe.append(float(f.v[cy, probe_x]))
-        tr.advance(record=hit, tick=tick - 1)
-        if (k + 1) % a.frame_every == 0:
-            frames.append(block_mean(f.vorticity(), a.sub))
-    segs = tr.flush()
+    for done in range(1, total + 1):
+        if recorder is not None:
+            f.step_and_move_particles(recorder)
+        else:
+            f.step()
+            hit = done % a.record_every == 0
+            if hit:
+                tick += 1
+                probe.append(float(f.v[cy, probe_x]))
+            tr.advance(record=hit, tick=tick - 1)
+            if done % a.frame_every == 0:
+                frames.append(block_mean(f.vorticity(), a.sub))
+        if done == total or done % progress_every == 0:
+            now = time.perf_counter()
+            ms_per_step = (now - previous_time) * 1000.0 / (done - previous_step)
+            captured = recorder.frame_count if recorder is not None else len(frames)
+            print(f"  recording {done:5d}/{total}  t={f.time:7.1f}  frames={captured}  "
+                  f"{ms_per_step:.2f} ms/step (physics + recording)", flush=True)
+            previous_time, previous_step = now, done
+    if recorder is not None:
+        segs, frames, probe = recorder.finish()
+    else:
+        segs = tr.flush()
     starts = np.array([s[0] for s in segs], dtype=np.int64)
     pts = [s[1] for s in segs]
     print("recorded %d steps in %.1fs  paths=%d  frames=%d  probe_x=%d"
-          % (total, time.time() - clock, len(pts), len(frames), probe_x))
+          % (total, time.perf_counter() - recording_start, len(pts), len(frames), probe_x), flush=True)
+    print("  encoding replay frames and particle paths...", flush=True)
 
     freq = shed_frequency(probe, probe_dt)
     st = freq * D / a.u
@@ -222,6 +301,7 @@ def main():
     dat = os.path.join(ROOT, "data")
     os.makedirs(web, exist_ok=True)
     os.makedirs(dat, exist_ok=True)
+    print("  writing web/flow_data.js and data/flow_data.json...", flush=True)
     blob = json.dumps(data, separators=(",", ":"))
     js_path = os.path.join(web, "flow_data.js")
     json_path = os.path.join(dat, "flow_data.json")
@@ -235,6 +315,17 @@ def main():
     print("St=%.3f  freq=%.5f  probe_std=%.3f  div_rms before/after=%.2e/%.2e  |u|/u_inf=%.2f"
           % (st, freq, float(np.std(probe)) if probe else 0.0,
              f.div_rms[0], f.div_rms[1], float(f.speed().max()) / a.u))
+    if a.pressure_kernel != "numpy":
+        last = f.last_projection
+        detail = (f" residual_inf={last.residual_inf:.3g} converged={last.converged}"
+                  if last.residual_inf is not None else "")
+        print(f"cpu_stages={a.cpu_stages} pressure={a.pressure_kernel} threads={last.threads} "
+              f"final_step_iters={last.iterations}{detail}")
+        if a.schedule != "dynamic":
+            profile = f.schedule_profile
+            print(f"schedule={a.schedule} workers=" + ",".join(
+                f"cpu{w['cpu']}/class{w['efficiency_class']}/{w['rows']}rows/w{w['weight']:.3f}" for w in profile
+            ))
 
 
 if __name__ == "__main__":
