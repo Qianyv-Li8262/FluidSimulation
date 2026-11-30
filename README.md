@@ -4,7 +4,7 @@
 [回放页](https://tonghaiting.github.io/FluidSimulation/web/replay.html) ·
 [源码仓库](https://github.com/tonghaiting/FluidSimulation)
 
-用 numpy 求解二维不可压缩 Navier–Stokes 方程，让来流绕过浸没固体——圆柱 / 方块 / 椭圆，
+用 numpy/C++ 求解二维不可压缩 Navier–Stokes 方程，让来流绕过浸没固体——圆柱 / 方块 / 椭圆，
 或者你自己导入的 STL / OBJ 模型、PNG 轮廓图——
 把示踪粒子的运动轨迹与涡度场导出成紧凑数据；浏览器端既可以直接播放 Python 算好的结果，
 也可以在一个可拖拽的交互面板里实时求解——两种用法共用同一套离散格式。

@@ -134,6 +134,7 @@ struct WorkSchedule {
     int calibration_samples = 0;
     int active_team = 0;
     int calibration_iterations = 0;
+    int calibration_halo = 1, calibration_tile_rows = 0;
     Kernel calibration_kernel = Kernel::scalar;
     Schedule mode = Schedule::dynamic;
 

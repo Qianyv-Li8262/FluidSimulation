@@ -6,6 +6,7 @@
 #include "tracer_recorder.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -60,6 +61,7 @@ struct ProjectionStats {
     double div_before;
     double div_after;
     int threads = 1;
+    double jacobi_ms = 0.0;
 };
 
 struct alignas(64) TileStats {
@@ -214,12 +216,12 @@ public:
     ProjectionStats step(Field u, Field v, Field p, double dt, double u_inf, double nu,
                          double vorticity_gain, int max_iterations, std::optional<double> tolerance,
                          double omega, const std::string& kernel, int threads, int tile_rows,
-                         const std::string& schedule);
+                         const std::string& schedule, int pressure_halo);
     ProjectionStats step_and_move_particles(Field u, Field v, Field p, TracerRecorder& recorder,
                                             double dt, double u_inf, double nu, double vorticity_gain,
                                             int max_iterations, std::optional<double> tolerance, double omega,
                                             const std::string& kernel, int threads, int tile_rows,
-                                            const std::string& schedule);
+                                            const std::string& schedule, int pressure_halo);
 
     py::list schedule_profile() const { return schedule_.profile(); }
 
@@ -254,6 +256,7 @@ private:
     std::vector<double> div_, scratch_;
     VelocityBuffer velocity_a_, velocity_b_;
     std::vector<TileStats> tile_stats_;
+    std::vector<std::vector<double>> pressure_tiles_;
     WorkSchedule schedule_;
     std::vector<std::vector<Span>> row_spans_, pair_spans_;
 
@@ -266,9 +269,9 @@ private:
                  solid_[i - width_] || solid_[i + width_]);
     }
 
-    Rows rows(const double* source, int y) const {
-        return {source + row(std::max(y - 1, 0)), source + row(y),
-                source + row(std::min(y + 1, height_ - 1))};
+    Rows rows(const double* source, int y, int origin = 0) const {
+        return {source + row(std::max(y - 1, 0) - origin), source + row(y - origin),
+                source + row(std::min(y + 1, height_ - 1) - origin)};
     }
 
     Neighbors neighbors(Rows field, int y, int x) const {
@@ -369,10 +372,11 @@ private:
     }
 
     template <bool Vector, bool Track>
-    void sweep_row(const double* src, double* dest, int y, double omega, Residual& error) const {
-        const auto r = rows(src, y);
+    void sweep_row(const double* src, double* dest, int y, double omega, Residual& error,
+                   int source_origin, int dest_origin) const {
+        const auto r = rows(src, y, source_origin);
         const double* rhs = div_.data() + row(y);
-        auto* out = dest + row(y);
+        auto* out = dest + row(y - dest_origin);
         const auto w = _mm256_set1_pd(omega);
         for (const auto& span : row_spans_[y]) {
             int x = span.begin;
@@ -398,11 +402,12 @@ private:
     }
 
     template <bool Track>
-    void sweep_pair(const double* src, double* dest, int y, double omega, Residual& error) const {
-        const auto r = rows(src, y);
-        const auto s = rows(src, y + 1);
+    void sweep_pair(const double* src, double* dest, int y, double omega, Residual& error,
+                    int source_origin, int dest_origin) const {
+        const auto r = rows(src, y, source_origin);
+        const auto s = rows(src, y + 1, source_origin);
         const auto* rhs = div_.data() + row(y);
-        auto* out = dest + row(y);
+        auto* out = dest + row(y - dest_origin);
         const auto w = _mm256_set1_pd(omega);
         for (const auto& span : pair_spans_[y]) {
             int x = span.begin;
@@ -432,16 +437,32 @@ private:
     }
 
     template <Kernel Mode, bool Track>
-    void sweep(const double* src, double* dest, double omega, Residual& error, int first, int last) const {
+    void sweep(const double* src, double* dest, double omega, Residual& error,
+               int first, int last, int source_origin = 0, int dest_origin = 0) const {
         if constexpr (Mode == Kernel::rolling) {
             int y = first;
-            if (y < last && y % 2 == 0) sweep_row<true, Track>(src, dest, y++, omega, error);
-            for (; y + 1 < last && y + 2 < height_; y += 2) sweep_pair<Track>(src, dest, y, omega, error);
-            for (; y < last; ++y) sweep_row<true, Track>(src, dest, y, omega, error);
+            if (y < last && y % 2 == 0) {
+                sweep_row<true, Track>(src, dest, y++, omega, error, source_origin, dest_origin);
+            }
+            for (; y + 1 < last && y + 2 < height_; y += 2) {
+                sweep_pair<Track>(src, dest, y, omega, error, source_origin, dest_origin);
+            }
+            for (; y < last; ++y) sweep_row<true, Track>(src, dest, y, omega, error, source_origin, dest_origin);
         } else {
-            for (int y = first; y < last; ++y) sweep_row<Mode == Kernel::avx2, Track>(src, dest, y, omega, error);
+            for (int y = first; y < last; ++y) {
+                sweep_row<Mode == Kernel::avx2, Track>(src, dest, y, omega, error, source_origin, dest_origin);
+            }
         }
     }
+
+    template <Kernel Mode, int Halo>
+    void pressure_tile(const double* source, double* dest, double omega, int first, int last,
+                       int remaining, std::vector<double>& local) const;
+
+    using PressureTile = void (FluidStepper::*)(const double*, double*, double, int, int, int,
+                                                std::vector<double>&) const;
+
+    template <Kernel Mode> static PressureTile pressure_tile_for(int halo);
 
     double final_residual(const double* p, int first, int last) const {
         Residual error;
@@ -499,6 +520,7 @@ private:
         int completed = 0;
         std::optional<double> residual;
         std::optional<bool> converged;
+        const auto start = std::chrono::steady_clock::now();
         for (; completed < limit; ++completed) {
             Residual error;
             sweep<Mode, Track>(src, dest, omega, error, 0, height_);
@@ -513,13 +535,15 @@ private:
             }
             std::swap(src, dest);
         }
+        const double jacobi_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         if constexpr (Track) {
             if (!residual) residual = final_residual(src, 0, height_);
             converged = *residual <= tol;
         }
         if (src != p) std::copy_n(src, size_, p);
         subtract_gradient<Mode>(u, v, p, 0, height_);
-        return {completed, residual, converged, before, rms_divergence(divergence_sum<Mode, false>(u, v, 0, height_))};
+        return {completed, residual, converged, before, rms_divergence(divergence_sum<Mode, false>(u, v, 0, height_)),
+                1, jacobi_ms};
     }
 
     template <Kernel Mode>
@@ -551,18 +575,19 @@ private:
     ProjectionStats perform_step(Field& u, Field& v, Field& p, double dt, double u_inf, double nu,
                                  double gain, int limit, std::optional<double> tolerance, double omega,
                                  const std::string& kernel, int threads, int tile_rows,
-                                 const std::string& schedule, RecordingStep recording);
+                                 const std::string& schedule, int pressure_halo, RecordingStep recording);
     template <Kernel Mode> ProjectionStats run_step(Velocity velocity, double* pressure, double dt,
                                                     double u_inf, double nu, double gain, int limit,
                                                     std::optional<double> tolerance, double omega,
                                                     RecordingStep recording);
     template <Kernel Mode, bool Track> ProjectionStats run_parallel_step(
         Velocity velocity, double* pressure, double dt, double u_inf, double nu, double gain,
-        int limit, double tolerance, double omega, int threads, int tile_rows, Schedule schedule,
+        int limit, double tolerance, double omega, int threads, int tile_rows, Schedule schedule, int pressure_halo,
         RecordingStep recording);
     template <Kernel Mode> ProjectionStats step_with_kernel(
         Velocity velocity, double* pressure, double dt, double u_inf, double nu, double gain,
         int limit, std::optional<double> tolerance, double omega, int threads, int tile_rows, Schedule schedule,
+        int pressure_halo,
         RecordingStep recording);
 };
 
@@ -572,7 +597,7 @@ private:
 #include "parallel_step.h"
 
 PYBIND11_MODULE(_pressure_cpu, m) {
-    m.doc() = "Single-threaded float64 fluid solver using AVX2";
+    m.doc() = "Float64 fluid solver using AVX2 and OpenMP";
     py::class_<TracerRecorder>(m, "TracerRecorder")
         .def(py::init<const Mask&, double, double, int, int, int, int, int, int, int, std::uint64_t>(),
              py::arg("solid").noconvert(), py::arg("dt"), py::arg("u_inf"), py::arg("count"),
@@ -586,7 +611,8 @@ PYBIND11_MODULE(_pressure_cpu, m) {
         .def_readonly("converged", &ProjectionStats::converged)
         .def_readonly("div_before", &ProjectionStats::div_before)
         .def_readonly("div_after", &ProjectionStats::div_after)
-        .def_readonly("threads", &ProjectionStats::threads);
+        .def_readonly("threads", &ProjectionStats::threads)
+        .def_readonly("jacobi_ms", &ProjectionStats::jacobi_ms);
     py::class_<FluidStepper>(m, "FluidStepper")
         .def(py::init<const Mask&>(), py::arg("solid").noconvert())
         .def("project", &FluidStepper::project,
@@ -603,13 +629,15 @@ PYBIND11_MODULE(_pressure_cpu, m) {
              py::arg("max_iterations") = 60, py::arg("tolerance") = py::none(),
              py::arg("omega") = 1.0, py::arg("kernel") = "rolling",
              py::arg("threads") = 1, py::arg("tile_rows") = 8,
-             py::arg("schedule") = "dynamic", "Run a full physics step, updating velocity and pressure in place.")
+             py::arg("schedule") = "dynamic", py::arg("pressure_halo") = 1,
+             "Run a full physics step, updating velocity and pressure in place.")
         .def("step_and_move_particles", &FluidStepper::step_and_move_particles,
              py::arg("u").noconvert(), py::arg("v").noconvert(), py::arg("p").noconvert(), py::arg("recorder"),
              py::arg("dt"), py::arg("u_inf"), py::arg("nu"), py::arg("vorticity_gain"),
              py::arg("max_iterations") = 60, py::arg("tolerance") = py::none(),
              py::arg("omega") = 1.0, py::arg("kernel") = "rolling",
              py::arg("threads") = 1, py::arg("tile_rows") = 8, py::arg("schedule") = "dynamic",
+             py::arg("pressure_halo") = 1,
              "Advance physics, tracers and replay sampling in one native call.")
         .def_property_readonly("schedule_profile", &FluidStepper::schedule_profile);
     m.attr("PressureProjector") = m.attr("FluidStepper");

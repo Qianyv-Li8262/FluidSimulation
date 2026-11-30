@@ -1,5 +1,6 @@
 import sys
 import unittest
+from itertools import product
 
 import numpy as np
 
@@ -143,7 +144,8 @@ class TestPressureCpu(unittest.TestCase):
                 parameters = dict(solid=mask, dt=.8, nu=nu, iters=count, vorticity_gain=gain,
                                   pressure_kernel=kernel, pressure_tol=tolerance)
                 serial = CpuStepFluid(width, height, **parameters)
-                parallel = CpuStepFluid(width, height, **parameters, threads=4, tile_rows=rows)
+                parallel = CpuStepFluid(width, height, **parameters, threads=4, tile_rows=rows,
+                                        pressure_halo=1 if tolerance is None else 8)
                 for fluid in (serial, parallel):
                     fluid.u, fluid.v, fluid.p = (field.copy() for field in state)
                 for _ in range(4):
@@ -157,6 +159,30 @@ class TestPressureCpu(unittest.TestCase):
                     self.assertEqual(a.converged, b.converged)
                     if tolerance is not None:
                         self.assertAlmostEqual(a.residual_inf, b.residual_inf, places=12)
+
+    def test_temporal_pressure_preserves_fixed_sweep_results(self):
+        rng = np.random.default_rng(431)
+        for width, height, count, rows in ((37, 25, 60, 7), (13, 9, 5, 2), (2, 2, 3, 99)):
+            mask = rng.random((height, width)) < .12
+            mask[0, 0] = mask[-1, -1] = True
+            state = [rng.normal(scale=.15, size=mask.shape) for _ in range(3)]
+            stepper = FluidStepper(mask)
+            for kernel in KERNELS:
+                args = dict(dt=.8, u_inf=1., nu=.05, vorticity_gain=.08, max_iterations=count,
+                            omega=.85, kernel=kernel, threads=4, tile_rows=rows)
+                reference = [field.copy() for field in state]
+                stats = stepper.step(*reference, **args)
+                for halo in range(2, 13):
+                    with self.subTest(shape=mask.shape, kernel=kernel, halo=halo):
+                        actual = [field.copy() for field in state]
+                        blocked = stepper.step(*actual, **args, pressure_halo=halo)
+                        self.assertEqual(blocked.iterations, count)
+                        self.assertIsNone(blocked.residual_inf)
+                        np.testing.assert_array_equal(actual[2][:, -1], 0.)
+                        np.testing.assert_allclose(actual, reference, rtol=1e-12, atol=1e-14)
+                        self.assertAlmostEqual(blocked.div_after, stats.div_after, places=12)
+            with self.assertRaisesRegex(ValueError, 'pressure_halo'):
+                stepper.step(*[field.copy() for field in state], **args, pressure_halo=13)
 
     def test_openmp_reports_advection_failure_and_reuses_workspace(self):
         fluid = CpuStepFluid(24, 16, threads=4, tile_rows=3)
@@ -173,9 +199,9 @@ class TestPressureCpu(unittest.TestCase):
         nx, ny, sub = 37, 19, 4
         solid = make_solid(nx, ny, 'circle', 9, 8, 3)
         outputs = []
-        for threads in (1, 4):
+        for threads, halo in ((1, 1), (4, 4)):
             f = CpuStepFluid(nx, ny, solid=solid, pressure_kernel='avx2', threads=threads,
-                             tile_rows=3, dt=.75, iters=12)
+                             tile_rows=3, dt=.75, iters=12, pressure_halo=halo)
             recorder = f.make_tracer_recorder(20, 6, 2, 3, sub, 21, 8, 17)
             expected_frames, expected_probe = [], []
             for step in range(1, 25):
@@ -202,11 +228,12 @@ class TestPressureCpu(unittest.TestCase):
         mask = make_solid(width, height, 'circle', 11, 12, 4)
         rng = np.random.default_rng(41)
         state = [rng.normal(scale=.15, size=mask.shape) for _ in range(3)]
-        for mode in ('pinned-dynamic', 'static', 'weighted'):
-            with self.subTest(mode=mode):
-                options = dict(solid=mask, iters=17, pressure_tol=.2, threads=4, tile_rows=3)
+        modes = ('pinned-dynamic', 'static', 'weighted')
+        for mode, tolerance in product(modes, (None, .2)):
+            with self.subTest(mode=mode, tolerance=tolerance):
+                options = dict(solid=mask, iters=17, threads=4, tile_rows=3, pressure_tol=tolerance)
                 reference = CpuStepFluid(width, height, **options)
-                actual = CpuStepFluid(width, height, **options, schedule=mode)
+                actual = CpuStepFluid(width, height, **options, schedule=mode, pressure_halo=6)
                 for fluid in (reference, actual):
                     fluid.u, fluid.v, fluid.p = (field.copy() for field in state)
                 for _ in range(4):

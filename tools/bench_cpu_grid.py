@@ -11,20 +11,22 @@ from fluid.cpu_solver import CpuStepFluid
 from fluid.solver import make_solid
 
 
-def measure(width, height, kernel, warmup, samples, threads, tile_rows, schedule='dynamic'):
+def measure(width, height, kernel, warmup, samples, threads, tile_rows, schedule='dynamic', pressure_halo=1):
     radius = width / 16.0
     solid = make_solid(width, height, 'circle', round(width * .18), round(height * .5), radius)
     fluid = CpuStepFluid(width, height, solid=solid, dt=1.0, nu=2 * radius / 300,
                          iters=60, vorticity_gain=.08, pressure_kernel=kernel,
-                         threads=threads, tile_rows=tile_rows, schedule=schedule)
+                         threads=threads, tile_rows=tile_rows, schedule=schedule, pressure_halo=pressure_halo)
     for _ in range(warmup):
         fluid.step()
-    elapsed = []
-    for _ in range(samples):
+    elapsed = np.empty(samples)
+    jacobi = np.empty(samples)
+    for i in range(samples):
         start = perf_counter_ns()
         fluid.step()
-        elapsed.append((perf_counter_ns() - start) / 1e6)
-    return np.asarray(elapsed), fluid.last_projection.threads, fluid.schedule_profile
+        elapsed[i] = (perf_counter_ns() - start) / 1e6
+        jacobi[i] = fluid.last_projection.jacobi_ms
+    return elapsed, jacobi, fluid.last_projection.threads, fluid.schedule_profile
 
 
 def main():
@@ -33,14 +35,18 @@ def main():
     parser.add_argument('--kernel', action='append', choices=('avx2', 'rolling'))
     parser.add_argument('--threads', type=int, action='append', help='OpenMP team size, repeat to compare')
     parser.add_argument('--schedule', action='append', choices=('dynamic', 'pinned-dynamic', 'static', 'weighted'))
-    parser.add_argument('--tile-rows', type=int, default=8)
+    parser.add_argument('--tile-rows', type=int, action='append', help='OpenMP tile height, repeat to compare')
+    parser.add_argument('--pressure-halo', type=int, action='append', choices=range(1, 13), metavar='1-12',
+                        help='Jacobi sweeps inside each pressure tile, repeat to compare')
     parser.add_argument('--warmup', type=int, default=40)
     parser.add_argument('--samples', type=int, default=120)
     parser.add_argument('--fps', type=float, default=60, help='target physics steps per second')
     args = parser.parse_args()
     thread_counts = args.threads or (1,)
+    tile_sizes = args.tile_rows or (8,)
+    depths = args.pressure_halo or (1,)
     if (min(args.width) < 4 or args.warmup < 0 or args.samples < 1 or not np.isfinite(args.fps) or
-            args.fps <= 0 or min(thread_counts) < 1 or args.tile_rows < 1):
+            args.fps <= 0 or min(thread_counts) < 1 or min(tile_sizes) < 1):
         parser.error('widths must be >= 4, warmup >= 0, and samples, fps, threads and tile rows positive')
     budget = 1000.0 / args.fps
     print(f'Physics budget {budget:.3f} ms, fixed 60 pressure and 15 diffusion iterations', flush=True)
@@ -50,10 +56,13 @@ def main():
             results = {}
             for requested in thread_counts:
                 for schedule in args.schedule or ('dynamic',):
-                    results[requested, schedule] = measure(width, height, kernel, args.warmup, args.samples,
-                                                          requested, args.tile_rows, schedule)
-            for (requested, schedule), (elapsed, actual, profile) in results.items():
-                baseline = results.get((1, schedule))
+                    for rows in tile_sizes:
+                        for halo in depths:
+                            results[requested, schedule, rows, halo] = measure(
+                                width, height, kernel, args.warmup, args.samples, requested, rows, schedule, halo,
+                            )
+            for (requested, schedule, rows, halo), (elapsed, jacobi, actual, profile) in results.items():
+                baseline = results.get((1, schedule, rows, halo))
                 median, p95 = np.percentile(elapsed, (50, 95))
                 fps = 1000.0 / elapsed.mean()
                 on_budget = 100.0 * np.mean(elapsed <= budget)
@@ -65,9 +74,9 @@ def main():
                     groups.append(f'class{kind}={len(workers)}w/{sum(w["rows"] for w in workers)}rows'
                                   f'@{workers[0]["weight"]:.3f}')
                 balance = ', ' + ' '.join(groups) if groups else ''
-                print(f'{width}x{height} {kernel} threads={actual}/{requested}, tile_rows={args.tile_rows}: '
+                print(f'{width}x{height} {kernel} threads={actual}/{requested}, tile_rows={rows}, halo={halo}: '
                       f'{schedule} median={median:.3f} ms, p95={p95:.3f} ms, mean_rate={fps:.1f} steps/s, '
-                      f'on_budget={on_budget:.1f}%, {verdict}{gain}{balance}', flush=True)
+                      f'jacobi={np.median(jacobi):.3f} ms, on_budget={on_budget:.1f}%, {verdict}{gain}{balance}', flush=True)
 
 
 if __name__ == '__main__':

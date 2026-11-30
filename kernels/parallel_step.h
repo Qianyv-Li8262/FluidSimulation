@@ -11,16 +11,63 @@
 // Included by pressure_cpu.cpp after the velocity kernels.
 namespace {
 
+template <Kernel Mode, int Halo>
+void FluidStepper::pressure_tile(const double* source, double* dest, double omega, int first, int last,
+                                 int remaining, std::vector<double>& local) const {
+    const int depth = std::min(Halo, remaining);
+    const int origin = first - std::min(first, depth - 1);
+    const auto half = local.size() / 2;
+    int source_origin = 0;
+    Residual unused;
+    for (int step = 1; step <= depth; ++step) {
+        // Each sweep consumes one row on each internal edge of the valid region.
+        const int halo = depth - step;
+        const int begin = first - std::min(first, halo);
+        const int end = last + std::min(height_ - last, halo);
+        auto* output = halo ? local.data() + ((step - 1) % 2) * half : dest;
+        const int dest_origin = halo ? origin : 0;
+        sweep<Mode, false>(source, output, omega, unused, begin, end, source_origin, dest_origin);
+        source = output;
+        source_origin = dest_origin;
+    }
+}
+
+template <Kernel Mode>
+FluidStepper::PressureTile FluidStepper::pressure_tile_for(int halo) {
+    switch (halo) {
+        case 2: return &FluidStepper::pressure_tile<Mode, 2>;
+        case 3: return &FluidStepper::pressure_tile<Mode, 3>;
+        case 4: return &FluidStepper::pressure_tile<Mode, 4>;
+        case 5: return &FluidStepper::pressure_tile<Mode, 5>;
+        case 6: return &FluidStepper::pressure_tile<Mode, 6>;
+        case 7: return &FluidStepper::pressure_tile<Mode, 7>;
+        case 8: return &FluidStepper::pressure_tile<Mode, 8>;
+        case 9: return &FluidStepper::pressure_tile<Mode, 9>;
+        case 10: return &FluidStepper::pressure_tile<Mode, 10>;
+        case 11: return &FluidStepper::pressure_tile<Mode, 11>;
+        case 12: return &FluidStepper::pressure_tile<Mode, 12>;
+        default: return nullptr;
+    }
+}
+
 template <Kernel Mode, bool Track>
 ProjectionStats FluidStepper::run_parallel_step(Velocity velocity, double* pressure, double dt,
                                                double u_inf, double nu, double gain, int limit,
                                                double tol, double omega, int threads, int tile_rows, Schedule mode,
-                                               RecordingStep recording) {
+                                               int pressure_halo, RecordingStep recording) {
     const auto advected = velocity_a_.fields(size_);
     const auto spare = velocity_b_.fields(size_);
     const int tile_count = 1 + (height_ - 1) / tile_rows;
     const bool pinned = mode != Schedule::dynamic;
     const bool static_rows = mode == Schedule::equal_static || mode == Schedule::weighted;
+    const int depth = Track ? 1 : std::min(limit, pressure_halo);
+    const auto blocked_tile = pressure_tile_for<Mode>(depth);
+    if (blocked_tile) {
+        const int core_rows = std::min(tile_rows, height_);
+        const int local_rows = core_rows + std::min(height_ - core_rows, 2 * (depth - 1));
+        pressure_tiles_.resize(threads);
+        for (auto& local : pressure_tiles_) local.resize(2 * row(local_rows));
+    }
     schedule_.mode = mode;
     if (pinned && int(schedule_.workers.size()) != threads) {
         schedule_.workers = select_cpus(threads);
@@ -48,10 +95,11 @@ ProjectionStats FluidStepper::run_parallel_step(Velocity velocity, double* press
     int completed = limit;
     int team_size = 1;
     std::optional<double> residual;
+    double jacobi_ms = 0.0;
     if (!pinned) clear_solid(velocity);
 
     // A single team stays alive through every stage and both Jacobi solvers.
-    // The implicit worksharing barrier is the dependency between time levels.
+    // The implicit worksharing barrier is the dependency between sweep batches.
     #pragma omp parallel num_threads(threads)
     {
         const int worker = omp_get_thread_num();
@@ -65,11 +113,14 @@ ProjectionStats FluidStepper::run_parallel_step(Velocity velocity, double* press
                 team_size = omp_get_num_threads();
                 if (mode == Schedule::weighted) {
                     if (schedule_.calibrated_team != team_size || schedule_.calibration_kernel != Mode ||
-                        schedule_.calibration_iterations != limit) {
+                        schedule_.calibration_iterations != limit || schedule_.calibration_halo != depth ||
+                        schedule_.calibration_tile_rows != tile_rows) {
                         schedule_.calibration_samples = 0;
                         schedule_.calibrated_team = team_size;
                         schedule_.calibration_kernel = Mode;
                         schedule_.calibration_iterations = limit;
+                        schedule_.calibration_halo = depth;
+                        schedule_.calibration_tile_rows = tile_rows;
                     }
                     calibration_warmup = schedule_.calibration_samples == 0;
                     calibration = schedule_.calibration_samples == 1;
@@ -167,30 +218,53 @@ ProjectionStats FluidStepper::run_parallel_step(Velocity velocity, double* press
                 tile_stats_[tile].div_before = divergence_sum<Mode, true>(velocity.u, velocity.v, first, last);
             });
 
-            for (int iteration = 0; iteration < limit; ++iteration) {
-                auto* source = iteration % 2 ? scratch_.data() : pressure;
-                auto* dest = iteration % 2 ? pressure : scratch_.data();
-                tiles([&](int tile) {
-                    const auto [first, last] = bounds(tile);
-                    Residual error;
-                    sweep<Mode, Track>(source, dest, omega, error, first, last);
-                    if constexpr (Track) tile_stats_[tile].residual = error.value();
-                });
-                if constexpr (Track) {
-                    #pragma omp single
-                    {
-                        double maximum = 0.0;
-                        for (int i = 0; i < items; ++i) maximum = std::max(maximum, tile_stats_[i].residual);
-                        if (iteration > 0 && maximum <= tol) {
-                            completed = iteration;
-                            residual = maximum;
+            std::chrono::steady_clock::time_point start;
+            if (worker == 0) start = std::chrono::steady_clock::now();
+            const double* final_pressure;
+            if (blocked_tile) {
+                auto* source = pressure;
+                auto* dest = scratch_.data();
+                auto& local = pressure_tiles_[worker];
+                for (int iteration = 0; iteration < limit; iteration += depth) {
+                    tiles([&](int tile) {
+                        const auto [first, last] = bounds(tile);
+                        for (int begin = first; begin < last;) {
+                            const int end = begin + std::min(tile_rows, last - begin);
+                            (this->*blocked_tile)(source, dest, omega, begin, end, limit - iteration, local);
+                            begin = end;
                         }
-                    }
-                    if (residual) break;
+                    });
+                    std::swap(source, dest);
                 }
+                final_pressure = source;
+            } else {
+                for (int iteration = 0; iteration < limit; ++iteration) {
+                    auto* source = iteration % 2 ? scratch_.data() : pressure;
+                    auto* dest = iteration % 2 ? pressure : scratch_.data();
+                    tiles([&](int tile) {
+                        const auto [first, last] = bounds(tile);
+                        Residual error;
+                        sweep<Mode, Track>(source, dest, omega, error, first, last);
+                        if constexpr (Track) tile_stats_[tile].residual = error.value();
+                    });
+                    if constexpr (Track) {
+                        #pragma omp single
+                        {
+                            double maximum = 0.0;
+                            for (int i = 0; i < items; ++i) maximum = std::max(maximum, tile_stats_[i].residual);
+                            if (iteration > 0 && maximum <= tol) {
+                                completed = iteration;
+                                residual = maximum;
+                            }
+                        }
+                        if (residual) break;
+                    }
+                }
+                final_pressure = completed % 2 ? scratch_.data() : pressure;
             }
-
-            const auto* final_pressure = completed % 2 ? scratch_.data() : pressure;
+            if (worker == 0) {
+                jacobi_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            }
             tiles([&](int tile) {
                 const auto [first, last] = bounds(tile);
                 if constexpr (Track) {
@@ -238,24 +312,24 @@ ProjectionStats FluidStepper::run_parallel_step(Velocity velocity, double* press
         if (!residual) residual = maximum;
         converged = *residual <= tol;
     }
-    return {completed, residual, converged, rms_divergence(before), rms_divergence(after), team_size};
+    return {completed, residual, converged, rms_divergence(before), rms_divergence(after), team_size, jacobi_ms};
 }
 
 template <Kernel Mode>
 ProjectionStats FluidStepper::step_with_kernel(Velocity velocity, double* pressure, double dt, double u_inf,
                                               double nu, double gain, int limit, std::optional<double> tolerance,
                                               double omega, int threads, int tile_rows, Schedule mode,
-                                              RecordingStep recording) {
-    if (threads == 1 && mode == Schedule::dynamic) {
+                                              int pressure_halo, RecordingStep recording) {
+    if (threads == 1 && mode == Schedule::dynamic && (pressure_halo == 1 || tolerance || limit == 1)) {
         schedule_.mode = mode;
         return run_step<Mode>(velocity, pressure, dt, u_inf, nu, gain, limit, tolerance, omega, recording);
     }
     if (tolerance) {
         return run_parallel_step<Mode, true>(velocity, pressure, dt, u_inf, nu, gain, limit,
-                                             *tolerance, omega, threads, tile_rows, mode, recording);
+                                             *tolerance, omega, threads, tile_rows, mode, pressure_halo, recording);
     }
     return run_parallel_step<Mode, false>(velocity, pressure, dt, u_inf, nu, gain, limit,
-                                          0.0, omega, threads, tile_rows, mode, recording);
+                                          0.0, omega, threads, tile_rows, mode, pressure_halo, recording);
 }
 
 }  // namespace

@@ -50,7 +50,24 @@ print(stats.iterations, stats.residual_inf, stats.converged, stats.div_after)
 
 ## OpenMP
 
-完整 C++ 路径支持 `--threads` 和 `--tile-rows`，Python `FluidStepper.step()` 对应参数为 `threads`、`tile_rows`。线程在一个物理步里复用同一组 OpenMP worker，各阶段用 `schedule(dynamic, 1)` 动态领取完整行块。每轮 Jacobi 末尾的屏障保证旧缓冲完整。启用压力容差时，在屏障后跨 tile 归约残差。`ProjectionStats.threads` 为 OpenMP 实际启用的线程数。
+完整 C++ 路径支持 `--threads` 和 `--tile-rows`，Python `FluidStepper.step()` 对应参数为 `threads`、`tile_rows`。线程在一个物理步里复用同一组 OpenMP worker。默认动态调度用 `schedule(dynamic, 1)` 领取覆盖网格全宽的行块。粘性扩散每轮同步一次。`ProjectionStats.threads` 为 OpenMP 实际启用的线程数。
+
+固定轮数的压力 Jacobi 支持 `--pressure-halo 1–12`，在 Python 中对应 `pressure_halo`。设深度为 H，每个 tile 从旧全局压力读取核心行和上下各 H 行依赖，在线程私有缓冲中连续推进 H 轮，每轮从上、下边各收窄一行，最后只把核心行写回另一个全局缓冲。全队每批同步一次。尾批只计算剩余轮数。静态和加权调度会把线程分到的行段再切成对应大小的 tile。默认深度 1 保留逐轮同步，启用 `--pressure-tol` 时也逐轮同步和归约残差，以保持原有提前退出语义。`ProjectionStats.jacobi_ms` 记录压力迭代及其同步的耗时。
+
+```powershell
+python tools/bench_cpu_grid.py 1456 --kernel avx2 --threads 16 --schedule pinned-dynamic --tile-rows 16 --pressure-halo 1 --pressure-halo 2 --pressure-halo 3
+```
+
+Core Ultra 9 275HX 上用 AVX2、`pinned-dynamic` 和固定 60 轮筛选 tile 行数与深度，再将入围配置交错复测三轮。表中为 87 个样本的中位数，基准使用 8 行、深度 1。
+
+| 网格 | 线程 | tile 行数 / 深度 | Jacobi 基准 → 分块 | 整步基准 → 分块 |
+| --- | ---: | ---: | ---: | ---: |
+| 224×132 | 8 | 16 / 6 | 0.360 → 0.165 ms | 0.602 → 0.386 ms |
+| 672×396 | 8 | 48 / 6 | 1.646 → 0.979 ms | 2.894 → 2.227 ms |
+| 1456×858 | 8 | 16 / 2 | 9.229 → 7.968 ms | 20.188 → 18.143 ms |
+| 1456×858 | 16 | 16 / 3 | 7.164 → 5.050 ms | 14.481 → 12.040 ms |
+
+在 1456×858、16 行 tile 上，深度 3 把迭代同步从 60 次降到 20 次。若按每个 tile 每批读取扩展区一次、写出核心区一次估算，全局压力数组的读写量约为 1.27 GB → 0.47 GB。实际 DRAM 流量取决于缓存命中率，也受右端项和其他阶段影响。
 
 直接 AVX2 压力和扩散的规则区手动展开为每次处理两个 4-lane 块。滚动压力核继续用相邻两行的寄存器复用，tile 边缘在相同行顺序下处理。
 
@@ -58,7 +75,7 @@ print(stats.iterations, stats.residual_inf, stats.converged, stats.div_after)
 
 `--schedule weighted` 在 Windows 的单处理器组上可选。OpenMP 读取工作线程编号和实际组大小，Win32 枚举进程允许的 CPU 及其 `EfficiencyClass`，每组优先使用性能等级较高的物理核。每个工作线程固定到相应逻辑 CPU，并检查自己正在该 CPU 上运行。每个物理步退出时恢复原线程亲和性。
 
-首次运行先用等长行段暖机一步，再用等长行段计时一步。计时只累加每个线程执行真实物理算子的时间，屏障等待在计时区间外。组内每种核心类型取 `行数 / 时间` 的中位数作为吞吐权重。后续按每个工作线程的权重划分连续行段，并用 OpenMP 屏障同步。实际线程组大小、压力内核或轮数变动时重新标定。`FluidStepper.schedule_profile` 返回每个线程的逻辑 CPU、核心等级、下一步计划行数、试算用时和权重。
+首次运行先用等长行段暖机一步，再用等长行段计时一步。计时只累加每个线程执行真实物理算子的时间，屏障等待在计时区间外。组内每种核心类型取 `行数 / 时间` 的中位数作为吞吐权重。后续按每个工作线程的权重划分连续行段，并用 OpenMP 屏障同步。实际线程组大小、压力内核、轮数、tile 行数或有效 halo 变动时重新标定。`FluidStepper.schedule_profile` 返回每个线程的逻辑 CPU、核心等级、下一步计划行数、试算用时和权重。
 
 `dynamic` 是默认的自由调度。比较绑核效果时用 `pinned-dynamic`，它使用同一份 CPU 映射加动态行块。比较权重的效果时用 `static`，它使用同一份 CPU 映射加等长行段。
 

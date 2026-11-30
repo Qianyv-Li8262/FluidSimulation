@@ -409,23 +409,25 @@ ProjectionStats FluidStepper::run_step(Velocity velocity, double* pressure, doub
 
 ProjectionStats FluidStepper::step(Field u, Field v, Field p, double dt, double u_inf, double nu,
                                   double gain, int limit, std::optional<double> tolerance, double omega,
-                                  const std::string& kernel, int threads, int tile_rows, const std::string& schedule) {
-    return perform_step(u, v, p, dt, u_inf, nu, gain, limit, tolerance, omega, kernel, threads, tile_rows, schedule, {});
+                                  const std::string& kernel, int threads, int tile_rows, const std::string& schedule,
+                                  int pressure_halo) {
+    return perform_step(u, v, p, dt, u_inf, nu, gain, limit, tolerance, omega,
+                        kernel, threads, tile_rows, schedule, pressure_halo, {});
 }
 
 ProjectionStats FluidStepper::step_and_move_particles(Field u, Field v, Field p, TracerRecorder& recorder,
                                                       double dt, double u_inf, double nu, double gain, int limit,
                                                       std::optional<double> tolerance, double omega,
                                                       const std::string& kernel, int threads, int tile_rows,
-                                                      const std::string& schedule) {
+                                                      const std::string& schedule, int pressure_halo) {
     return perform_step(u, v, p, dt, u_inf, nu, gain, limit, tolerance, omega, kernel, threads, tile_rows,
-                        schedule, recorder.prepare(width_, height_, dt, u_inf));
+                        schedule, pressure_halo, recorder.prepare(width_, height_, dt, u_inf));
 }
 
 ProjectionStats FluidStepper::perform_step(Field& u, Field& v, Field& p, double dt, double u_inf, double nu,
                                            double gain, int limit, std::optional<double> tolerance, double omega,
                                            const std::string& kernel, int threads, int tile_rows,
-                                           const std::string& schedule, RecordingStep recording) {
+                                           const std::string& schedule, int pressure_halo, RecordingStep recording) {
     const auto velocity = check_velocity(u, v);
     check_pressure(u, v, p, limit, tolerance, omega);
     if (!std::isfinite(dt) || dt <= 0.0 || !std::isfinite(u_inf) ||
@@ -433,16 +435,17 @@ ProjectionStats FluidStepper::perform_step(Field& u, Field& v, Field& p, double 
         throw py::value_error("step requires finite parameters and positive dt");
     }
     if (threads < 1 || tile_rows < 1) throw py::value_error("threads and tile_rows must be positive");
+    if (pressure_halo < 1 || pressure_halo > 12) throw py::value_error("pressure_halo must be between 1 and 12");
     const auto mode = parse_schedule(schedule);
     auto* pressure = p.mutable_data();
     ProjectionStats stats{};
     switch (parse_kernel(kernel)) {
         case Kernel::scalar: stats = step_with_kernel<Kernel::scalar>(velocity, pressure, dt, u_inf, nu, gain,
-                                                                     limit, tolerance, omega, threads, tile_rows, mode, recording); break;
+                                                limit, tolerance, omega, threads, tile_rows, mode, pressure_halo, recording); break;
         case Kernel::avx2: stats = step_with_kernel<Kernel::avx2>(velocity, pressure, dt, u_inf, nu, gain,
-                                                               limit, tolerance, omega, threads, tile_rows, mode, recording); break;
+                                                limit, tolerance, omega, threads, tile_rows, mode, pressure_halo, recording); break;
         case Kernel::rolling: stats = step_with_kernel<Kernel::rolling>(velocity, pressure, dt, u_inf, nu, gain,
-                                                                      limit, tolerance, omega, threads, tile_rows, mode, recording); break;
+                                                limit, tolerance, omega, threads, tile_rows, mode, pressure_halo, recording); break;
     }
     if (recording.recorder) recording.recorder->complete(recording, velocity.v);
     return stats;

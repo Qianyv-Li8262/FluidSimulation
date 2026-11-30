@@ -102,6 +102,8 @@ def parse_args():
                    help="C++ 范围：压力，扩散加压力，或者完整物理步")
     w.add_argument("--threads", type=int, default=1, help="完整 C++ 步进的 OpenMP 线程数")
     w.add_argument("--tile-rows", type=int, default=8, help="每个 OpenMP tile 的行数")
+    w.add_argument("--pressure-halo", type=int, choices=range(1, 13), default=1, metavar="1–12",
+                   help="固定轮数时每个压力 tile 在本地推进几轮；1 逐轮同步")
     w.add_argument("--schedule", choices=["dynamic", "pinned-dynamic", "static", "weighted"],
                    default="dynamic", help="完整 C++ 物理步的 OpenMP 调度方式")
     w.add_argument("--pressure-tol", type=float, default=None,
@@ -129,6 +131,8 @@ def parse_args():
         p.error("--threads 和 --tile-rows 必须是正整数")
     if args.cpu_stages != "step" and (args.threads != 1 or args.schedule != "dynamic"):
         p.error("多线程和绑核调度需要 --cpu-stages step")
+    if args.cpu_stages != "step" and args.pressure_halo != 1:
+        p.error("--pressure-halo 需要 --cpu-stages step")
     if args.pressure_kernel == "numpy" and args.pressure_tol is not None:
         p.error("--pressure-tol 需要 C++ 压力后端")
     if args.pressure_kernel not in ("numpy", "auto") and not 1 <= args.iters <= 60:
@@ -167,7 +171,8 @@ def select_backend(args):
     solver = {"pressure": CpuPressureFluid, "diffusion": CpuDiffusionFluid, "step": CpuStepFluid}[args.cpu_stages]
     options = {"pressure_kernel": args.pressure_kernel, "pressure_tol": args.pressure_tol}
     if args.cpu_stages == "step":
-        options.update(threads=args.threads, tile_rows=args.tile_rows, schedule=args.schedule)
+        options.update(threads=args.threads, tile_rows=args.tile_rows, schedule=args.schedule,
+                       pressure_halo=args.pressure_halo)
     return solver, options
 
 
@@ -321,6 +326,9 @@ def main():
                   if last.residual_inf is not None else "")
         print(f"cpu_stages={a.cpu_stages} pressure={a.pressure_kernel} threads={last.threads} "
               f"final_step_iters={last.iterations}{detail}")
+        if a.cpu_stages == "step":
+            halo = a.pressure_halo if a.pressure_tol is None and a.iters > 1 else 1
+            print(f"pressure_halo={halo} final_step_jacobi={last.jacobi_ms:.3f} ms")
         if a.schedule != "dynamic":
             profile = f.schedule_profile
             print(f"schedule={a.schedule} workers=" + ",".join(

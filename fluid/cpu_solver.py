@@ -46,11 +46,12 @@ class CpuDiffusionFluid(CpuPressureFluid):
 
 
 class CpuStepFluid(CpuPressureFluid):
-    def __init__(self, *args, threads=1, tile_rows=8, schedule='dynamic', **kwargs):
+    def __init__(self, *args, threads=1, tile_rows=8, schedule='dynamic', pressure_halo=1, **kwargs):
         super().__init__(*args, **kwargs)
         self.threads = threads
         self.tile_rows = tile_rows
         self.schedule = schedule
+        self.pressure_halo = pressure_halo
 
     @property
     def schedule_profile(self):
@@ -61,7 +62,7 @@ class CpuStepFluid(CpuPressureFluid):
         self.last_projection = self._kernels.step(
             self.u, self.v, self.p, self.dt, self.u_inf, self.nu, self.eps,
             self.iters, self.pressure_tol, self.omega, self.pressure_kernel, self.threads, self.tile_rows,
-            self.schedule,
+            self.schedule, self.pressure_halo,
         )
         self.div_rms = self.last_projection.div_before, self.last_projection.div_after
         self.time += self.dt
@@ -77,7 +78,7 @@ class CpuStepFluid(CpuPressureFluid):
         self.last_projection = self._kernels.step_and_move_particles(
             self.u, self.v, self.p, recorder, self.dt, self.u_inf, self.nu, self.eps,
             self.iters, self.pressure_tol, self.omega, self.pressure_kernel, self.threads, self.tile_rows,
-            self.schedule,
+            self.schedule, self.pressure_halo,
         )
         self.div_rms = self.last_projection.div_before, self.last_projection.div_after
         self.time += self.dt
