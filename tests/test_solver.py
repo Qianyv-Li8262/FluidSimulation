@@ -111,6 +111,22 @@ class StrouhalTest(unittest.TestCase):
     def test_too_short_series_returns_zero(self):
         self.assertEqual(run_sim.shed_frequency(np.array([0.0, 1.0, 0.0]), 0.5), 0.0)
 
+    def test_low_amplitude_noise_is_not_a_vortex_street(self):
+        dt = 0.5
+        t = np.arange(0.0, 60.0, dt)
+        rng = np.random.default_rng(3)
+        noise = 0.01 * np.sin(2.0 * np.pi * 2.3 * t) + 0.002 * rng.standard_normal(t.size)
+        self.assertEqual(run_sim.shed_frequency(noise, dt, min_std=0.04), 0.0)
+        street = np.sin(2.0 * np.pi * 0.2 * t)
+        self.assertAlmostEqual(run_sim.shed_frequency(street, dt, min_std=0.04), 0.2, delta=0.01)
+
+    def test_irregular_crossings_are_not_a_vortex_street(self):
+        # 幅值超过门槛但过零间隔混乱：翼型示例的假 St 就属于这一类
+        dt = 0.5
+        rng = np.random.default_rng(5)
+        noise = 0.06 * rng.standard_normal(120)
+        self.assertEqual(run_sim.shed_frequency(noise, dt, min_std=0.04), 0.0)
+
 
 class EncodingTest(unittest.TestCase):
     def test_int16_roundtrip_error_is_bounded(self):

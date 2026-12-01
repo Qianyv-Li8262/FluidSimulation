@@ -50,14 +50,22 @@ def block_mean(a, sub):
     return a[: hy * sub, : hx * sub].reshape(hy, sub, hx, sub).mean(axis=(1, 3))
 
 
-def shed_frequency(series, sample_dt):
+def shed_frequency(series, sample_dt, min_std=0.0, max_mad=0.35):
     """尾流中心线横速探针的过零周期估计；相邻两次过零算半个周期。
 
     过零用线性插值定位，间隔取中位数。不用 FFT：记录窗口往往只有 1~2 个周期，
     FFT 只会把窗函数最低的 bin 当成主峰，给出假的低频解。
+
+    两个假阳性门槛，与浏览器面板一致：
+    - min_std：探针信号标准差低于它时认为没有周期性脱落（否则噪声也会过零）；
+    - max_mad：过零间隔的 MAD/中位数超过它时认为过零没有规则周期。翼型示例
+      的信号幅值不小（σ≈0.044），但间隔 MAD/中位数≈0.52，是宽带噪声而不是
+      涡街，修复前会报出假的高频 St。
     """
     x = np.asarray(series, dtype=np.float64)
     if x.size < 12:
+        return 0.0
+    if float(np.std(x)) < min_std:
         return 0.0
     x = x - np.median(x)
     cross = []
@@ -68,8 +76,14 @@ def shed_frequency(series, sample_dt):
             cross.append((i + frac) * sample_dt)
     if len(cross) < 5:
         return 0.0
-    half = float(np.median(np.diff(cross)))
-    return 1.0 / (2.0 * half) if half > 0.0 else 0.0
+    gaps = np.diff(cross)
+    half = float(np.median(gaps))
+    if not half > 0.0:
+        return 0.0
+    mad = float(np.median(np.abs(gaps - half)))
+    if mad > max_mad * half:
+        return 0.0
+    return 1.0 / (2.0 * half)
 
 
 def parse_args():
@@ -177,7 +191,7 @@ def main():
     print("recorded %d steps in %.1fs  paths=%d  frames=%d  probe_x=%d"
           % (total, time.time() - clock, len(pts), len(frames), probe_x))
 
-    freq = shed_frequency(probe, probe_dt)
+    freq = shed_frequency(probe, probe_dt, min_std=0.04 * a.u)
     st = freq * D / a.u
 
     lens = np.array([p.shape[0] for p in pts], dtype=np.int64) if pts else np.array([0])
