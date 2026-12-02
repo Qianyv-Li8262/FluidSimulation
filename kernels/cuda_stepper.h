@@ -4,10 +4,17 @@
 #include <memory>
 #include <utility>
 
+struct CudaStencilOptions {
+    int diffusion_chebyshev = 0;
+    bool diffusion_soa = false;
+    bool diffusion_cluster = false;
+};
+
 class CudaStepper {
 public:
     CudaStepper(int nx, int ny, const bool* solid, float dt, float u_inf, float nu,
-                float gain, int iterations, float omega, int pressure_halo, int pressure_tile_rows);
+                float gain, int iterations, float omega, int pressure_halo, int pressure_tile_rows,
+                int diffusion_halo = 5, int diffusion_tile_rows = 24, CudaStencilOptions stencil = {});
     ~CudaStepper();
 
     int width() const;

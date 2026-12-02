@@ -108,6 +108,15 @@ def parse_args():
                    help="每个压力 tile 在本地推进几轮。CPU 支持 1–12，默认 1。CUDA 支持 1–16，默认 3")
     w.add_argument("--cuda-pressure-tile-rows", type=int, choices=[4, 8, 16, 32],
                    help="CUDA 压力 tile 的核心高度，默认 8 行")
+    w.add_argument("--cuda-diffusion-halo", type=int, choices=range(1, 16), metavar="1–15",
+                   help="CUDA 扩散 tile 在寄存器中推进的轮数，默认 5")
+    w.add_argument("--cuda-diffusion-tile-rows", type=int, choices=[8, 16, 24, 32],
+                   help="CUDA 扩散 tile 的核心高度，默认 24 行")
+    w.add_argument("--cuda-diffusion-chebyshev", type=int, choices=range(1, 16), metavar="1–15",
+                   help="用指定次数的 Chebyshev stencil 更新求解隐式扩散")
+    w.add_argument("--cuda-diffusion-soa", action="store_true", help="扩散内核用 SoA 交换 shared memory 边缘")
+    w.add_argument("--cuda-diffusion-cluster", action="store_true",
+                   help="用相邻两个 CUDA block 构成扩散 tile 并交换 distributed shared memory")
     w.add_argument("--schedule", choices=["dynamic", "pinned-dynamic", "static", "weighted"],
                    default="dynamic", help="完整 C++ 物理步的 OpenMP 调度方式")
     w.add_argument("--pressure-tol", type=float, default=None,
@@ -140,11 +149,16 @@ def parse_args():
             p.error("--mg-cycles 需要 CPU C++ 后端")
         args.pressure_halo = args.pressure_halo or 3
         args.cuda_pressure_tile_rows = args.cuda_pressure_tile_rows or 8
+        args.cuda_diffusion_halo = args.cuda_diffusion_halo or 5
+        args.cuda_diffusion_tile_rows = args.cuda_diffusion_tile_rows or 24
         if not 1 <= args.iters <= 60:
             p.error("--backend cuda 要求 --iters 为 1–60")
     else:
         if args.cuda_pressure_tile_rows is not None:
             p.error("--cuda-pressure-tile-rows 需要 --backend cuda")
+        if (args.cuda_diffusion_halo is not None or args.cuda_diffusion_tile_rows is not None or
+                args.cuda_diffusion_chebyshev is not None or args.cuda_diffusion_soa or args.cuda_diffusion_cluster):
+            p.error("CUDA 扩散选项需要 --backend cuda")
         args.pressure_halo = args.pressure_halo or 1
         if args.pressure_halo > 12:
             p.error("CPU 后端的 --pressure-halo 范围为 1–12")
@@ -186,7 +200,11 @@ def select_backend(args):
                 from cuda_solver import CudaFluid
         except ImportError as exc:
             sys.exit(f"无法加载 CUDA 扩展 ({exc})。请按 README 构建后重试。")
-        return CudaFluid, {"pressure_halo": args.pressure_halo, "pressure_tile_rows": args.cuda_pressure_tile_rows}
+        return CudaFluid, {"pressure_halo": args.pressure_halo, "pressure_tile_rows": args.cuda_pressure_tile_rows,
+                           "diffusion_halo": args.cuda_diffusion_halo,
+                           "diffusion_tile_rows": args.cuda_diffusion_tile_rows,
+                           "diffusion_chebyshev": args.cuda_diffusion_chebyshev or 0,
+                           "diffusion_soa": args.cuda_diffusion_soa, "diffusion_cluster": args.cuda_diffusion_cluster}
     if args.pressure_kernel == "numpy":
         return Fluid, {}
     automatic = args.pressure_kernel == "auto"
@@ -361,6 +379,9 @@ def main():
     if a.mg_cycles:
         data["meta"].update(pressure_solver="multigrid", mg_cycles=a.mg_cycles)
 
+    if a.cuda_diffusion_chebyshev is not None:
+        data["meta"]["diffusion_chebyshev"] = a.cuda_diffusion_chebyshev
+
     web = os.path.join(ROOT, "web")
     dat = os.path.join(ROOT, "data")
     os.makedirs(web, exist_ok=True)
@@ -382,6 +403,7 @@ def main():
     if a.backend == "cuda":
         print(f"backend=cuda precision=fp32 pressure_halo={a.pressure_halo} "
               f"pressure_tile_rows={a.cuda_pressure_tile_rows} final_step_iters={a.iters}")
+        print(f"diffusion_halo={a.cuda_diffusion_halo} diffusion_tile_rows={a.cuda_diffusion_tile_rows}")
     elif a.pressure_kernel != "numpy":
         last = f.last_projection
         detail = (f" residual_inf={last.residual_inf:.3g} converged={last.converged}"

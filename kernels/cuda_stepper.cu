@@ -1,6 +1,7 @@
 #include "cuda_stepper.h"
 
 #include <cuda_runtime.h>
+#include <cooperative_groups.h>
 #include <math_constants.h>
 #include <cub/block/block_reduce.cuh>
 
@@ -99,28 +100,26 @@ __global__ void advect(Grid g, const float2* velocity, float2* out, float dt) {
     }
 }
 
-__global__ void diffuse(Grid g, const float2* old, const float2* rhs, float2* next,
-                        float a, float inverse) {
-    const int x = blockIdx.x * lanes + threadIdx.x;
-    const int y0 = blockIdx.y * rows + threadIdx.y;
-    if (x >= g.nx) return;
-    #pragma unroll
-    for (int offset = 0; offset < rows; offset += warps) {
-        const int y = y0 + offset;
-        if (y >= g.ny) continue;
-        const int i = g.index(x, y);
-        // Solid velocities started at zero in advection and stay zero in both buffers.
-        const auto flags = g.cells[i];
-        const auto l = old[flags & Left ? i : i - 1];
-        const auto r = old[flags & Right ? i : i + 1];
-        const auto t = old[flags & Top ? i : i - g.nx];
-        const auto b = old[flags & Bottom ? i : i + g.nx];
-        const auto sum = add(add(add(l, r), t), b);
-        next[i] = flags & Solid ? make_float2(0.0f, 0.0f)
-                                : make_float2(fmaf(a, sum.x, rhs[i].x) * inverse,
-                                              fmaf(a, sum.y, rhs[i].y) * inverse);
+constexpr int max_diffusion_steps = 15;
+
+std::array<float, max_diffusion_steps> chebyshev_weights(int count, double low, double high) {
+    constexpr double pi = 3.14159265358979323846;
+    std::array<float, max_diffusion_steps> result{};
+    int extent = 1;
+    while (extent < count) extent *= 2;
+    int next = 0;
+    // Visit roots across the interval, starting with the conservative step.
+    for (int position = 0; position < extent; ++position) {
+        int root = 0;
+        for (int bit = 1, i = position; bit < extent; bit *= 2, i >>= 1) root = 2 * root + (i & 1);
+        if (root >= count) continue;
+        const double angle = pi * (root + 0.5) / count;
+        result[next++] = float(2.0 / ((high + low) + (high - low) * std::cos(angle)));
     }
+    return result;
 }
+
+#include "cuda_diffusion.cuh"
 
 __device__ float divergence_at(Grid g, const float2* v, int x, int y) {
     const int i = g.index(x, y);
@@ -399,7 +398,8 @@ struct CudaStepper::Impl {
         check(cudaMemcpyAsync(host, device, sizeof(T) * size, cudaMemcpyDeviceToHost, stream));
     }
 
-    void capture(float u_inf, float a, float gain, int iterations, float omega, int halo, int tile_rows) {
+    void capture(float u_inf, float a, float gain, int iterations, float omega, int halo, int tile_rows,
+                 int diffusion_halo, int diffusion_tile_rows, CudaStencilOptions stencil) {
         const dim3 block(lanes, warps);
         const auto tall_tiles = tiles(grid.nx, grid.ny, rows);
         const auto short_tiles = tiles(grid.nx, grid.ny, warps);
@@ -409,12 +409,20 @@ struct CudaStepper::Impl {
             advect<<<tall_tiles, block, 0, stream>>>(grid, velocity.data, advected.data, dt);
             const float2* intermediate = advected.data;
             if (a > 0.0f) {
-                const int sweeps = std::max(4, iterations / 4);
                 const float inverse = 1.0f / (1.0f + 4.0f * a);
-                for (int sweep = 0; sweep < sweeps; ++sweep) {
-                    auto* dest = diffusion[sweep % 2].data;
-                    diffuse<<<tall_tiles, block, 0, stream>>>(grid, intermediate, advected.data, dest, a, inverse);
+                const int sweeps = stencil.diffusion_chebyshev ? stencil.diffusion_chebyshev
+                                                              : std::max(4, iterations / 4);
+                const auto steps = chebyshev_weights(stencil.diffusion_chebyshev, 1.0, 1.0 + 8.0 * a);
+                int batch = 0;
+                for (int remaining = sweeps; remaining > 0;) {
+                    const int depth = std::min(diffusion_halo, remaining);
+                    auto* dest = diffusion[batch++ % 2].data;
+                    DiffusionWeights weights;
+                    std::copy_n(steps.data() + (sweeps - remaining), depth, weights.step);
+                    diffusion_launcher(depth, stencil)(grid, intermediate, advected.data, dest, a, inverse,
+                                                        diffusion_tile_rows, stream, weights, depth);
                     intermediate = dest;
+                    remaining -= depth;
                 }
             }
             if (gain > 0.0f) {
@@ -453,7 +461,8 @@ struct CudaStepper::Impl {
 };
 
 CudaStepper::CudaStepper(int nx, int ny, const bool* solid, float dt, float u_inf, float nu,
-                         float gain, int iterations, float omega, int pressure_halo, int pressure_tile_rows)
+                         float gain, int iterations, float omega, int pressure_halo, int pressure_tile_rows,
+                         int diffusion_halo, int diffusion_tile_rows, CudaStencilOptions stencil)
     : impl_(std::make_unique<Impl>()) {
     if (nx < 2 || ny < 2 || nx > (1 << 24) || ny > 65535 * warps ||
         nx > (std::numeric_limits<int>::max() - reduce_threads) / ny) {
@@ -469,6 +478,19 @@ CudaStepper::CudaStepper(int nx, int ny, const bool* solid, float dt, float u_in
     if (pressure_tile_rows != 4 && pressure_tile_rows != 8 && pressure_tile_rows != 16 &&
         pressure_tile_rows != 32) {
         throw std::invalid_argument("CUDA pressure tile height must be 4, 8, 16 or 32");
+    }
+    if (diffusion_halo < 1 || diffusion_halo > max_diffusion_steps ||
+        diffusion_tile_rows < 8 || diffusion_tile_rows > 32 || diffusion_tile_rows % 8) {
+        throw std::invalid_argument("CUDA diffusion requires halo 1–15 and tile height 8, 16, 24 or 32");
+    }
+    if (stencil.diffusion_chebyshev < 0 || stencil.diffusion_chebyshev > max_diffusion_steps) {
+        throw std::invalid_argument("invalid diffusion Chebyshev step count");
+    }
+    if (stencil.diffusion_cluster) {
+        int device, supported;
+        check(cudaGetDevice(&device));
+        check(cudaDeviceGetAttribute(&supported, cudaDevAttrClusterLaunch, device));
+        if (!supported) throw std::invalid_argument("the CUDA device does not support cluster launch");
     }
     auto& s = *impl_;
     s.count = nx * ny;
@@ -512,7 +534,8 @@ CudaStepper::CudaStepper(int nx, int ny, const bool* solid, float dt, float u_in
     initialize<<<s.reduction_blocks, reduce_threads, 0, s.stream>>>(s.grid, s.velocity.data, u_inf);
     check(cudaGetLastError());
     synchronize();
-    s.capture(u_inf, a, gain, iterations, omega, pressure_halo, pressure_tile_rows);
+    s.capture(u_inf, a, gain, iterations, omega, pressure_halo, pressure_tile_rows,
+              diffusion_halo, diffusion_tile_rows, stencil);
 }
 
 CudaStepper::~CudaStepper() = default;

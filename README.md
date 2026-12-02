@@ -92,6 +92,10 @@ Linux 下可省略 `-G "NMake Makefiles"`，按显卡填写 CUDA 架构。扩展
 
 CUDA 涡度约束的归一化保护项取 `max(1e-12, 8 * eps_fp32 * abs(u_inf))`，减弱低于单精度分辨率的梯度。Graph 在构造求解器时固定网格和物理参数。
 
+CUDA 速度扩散用寄存器保存每线程的一段连续旧行，warp shuffle 交换左右邻点，shared memory 交换相邻 warp 的上下边缘。每批把 `H` 轮 Jacobi 留在片上推进，分批尾部按剩余轮数执行。`--cuda-diffusion-halo 1–15` 设置批深，`--cuda-diffusion-tile-rows 8|16|24|32` 设置核心高度。默认 `H=5`、24 行，`--iters 60` 的 15 轮扩散在 Graph 里分为 3 批。`H>8` 使用两组并排的 warp，扩大输入 tile 的宽度。
+
+`--cuda-diffusion-chebyshev N` 用 N 次 Chebyshev 更新求速度扩散。`--cuda-diffusion-soa` 切换 shared memory 边缘布局。`--cuda-diffusion-cluster` 在支持的设备上用两个 block 交换分布式 shared memory。
+
 Python 接口 `fluid.cuda_solver.CudaFluid.step()` 异步提交一步。`synchronize()` 等待队列完成，`snapshot()` 返回 FP32 的 `u/v/p` 主机副本。回放时在 GPU 上计算涡度降采样和 RK2 中点速度，在 CPU 上管理示踪粒子轨迹。
 
 ## 功能展示
