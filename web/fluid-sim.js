@@ -126,11 +126,12 @@
           for (let i = 0; i < nx; i++) {
             const k = j * nx + i;
             if (solid[k]) continue;
+            // 固体邻点按 0 计入(Dirichlet 无滑移)；域外邻点跳过(Neumann)
             let sum = 0, cnt = 0;
-            if (i > 0 && !solid[k - 1]) { sum += f[k - 1]; cnt++; }
-            if (i < nx - 1 && !solid[k + 1]) { sum += f[k + 1]; cnt++; }
-            if (j > 0 && !solid[k - nx]) { sum += f[k - nx]; cnt++; }
-            if (j < ny - 1 && !solid[k + nx]) { sum += f[k + nx]; cnt++; }
+            if (i > 0) { if (!solid[k - 1]) sum += f[k - 1]; cnt++; }
+            if (i < nx - 1) { if (!solid[k + 1]) sum += f[k + 1]; cnt++; }
+            if (j > 0) { if (!solid[k - nx]) sum += f[k - nx]; cnt++; }
+            if (j < ny - 1) { if (!solid[k + nx]) sum += f[k + nx]; cnt++; }
             f[k] = (rhs[k] + a * sum) / (1 + a * cnt);
           }
         }
@@ -377,8 +378,9 @@
     }
   }
 
-  /* 过零法估计脱落数：相邻过零间隔是中位数半周期。短窗口 FFT 只会把窗函数
-     最低 bin 当成主峰，给出假的低频解。 */
+  /* 过零法估计脱落数：相邻过零间隔取中位数作半周期。短窗口 FFT 只会把窗函数
+     最低 bin 当成主峰，给出假的低频解。过零间隔的 MAD/中位数超过 0.35 时认为
+     是宽带噪声而不是周期涡街，返回 0（翼型示例的窄尾流就是这样被挡掉的）。 */
   function strouhal(series, sampleDt, D, uInf) {
     if (series.length < 12) return 0;
     let med = 0;
@@ -399,6 +401,8 @@
     gaps.sort((a, b) => a - b);
     const half = gaps[gaps.length >> 1];
     if (!(half > 0)) return 0;
+    const dev = gaps.map(g => Math.abs(g - half)).sort((a, b) => a - b);
+    if (dev[dev.length >> 1] > 0.35 * half) return 0;
     return D / (2 * half) / uInf;
   }
 

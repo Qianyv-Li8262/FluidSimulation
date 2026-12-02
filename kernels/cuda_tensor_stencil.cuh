@@ -206,7 +206,8 @@ __global__ void tensor_temporal_stencil(Grid g, const Value* old, const Value* r
         uint8_t mask = outside;
         if (row > 0 && row <= height && g.contains(x, y)) {
             const int j = g.index(x, y);
-            mask = g.cells[j];
+            if constexpr (TensorTile<Value>::vector) mask = g.diffusion_flags(j, x, y);
+            else mask = g.cells[j];
             const Value p = old[j];
             value = tensor_round(load(x, y, mask, p));
             b = old == rhs ? p : rhs[j];
@@ -289,7 +290,7 @@ __global__ void diffusion_defect(Grid g, const float2* source, float2* residual,
     const int y = int(blockIdx.y) * warps + threadIdx.y;
     if (!g.contains(x, y)) return;
     const int i = g.index(x, y);
-    const auto flags = g.cells[i];
+    const auto flags = g.diffusion_flags(i, x, y);
     float2 r{};
     if (!(flags & Solid)) {
         const auto center = source[i];

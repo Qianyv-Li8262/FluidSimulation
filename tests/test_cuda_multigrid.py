@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from fluid.solver import make_solid
+from fluid.solver import Fluid, make_solid
 
 try:
     from fluid.cuda_solver import CudaFluid
@@ -116,6 +116,42 @@ class TestCudaMultigrid(unittest.TestCase):
                     np.testing.assert_array_equal(actual, field)
                 for actual, field in zip(native.solver_inputs(), reference.solver_inputs()):
                     np.testing.assert_array_equal(actual, field)
+
+    def test_diffusion_matches_solid_dirichlet_reference(self):
+        nx, ny = 37, 21
+        solid = make_solid(nx, ny, "circle", 13, 9, 4)
+        solid[0, 5:9] = solid[-2:, 17:26] = True
+        y, x = np.indices((ny, nx))
+        velocity = np.stack((0.8 + 0.2 * np.sin(x / 7), 0.1 * np.cos(y / 3)), axis=-1).astype(np.float32)
+        velocity[solid] = 0
+        pressure = np.zeros((ny, nx), dtype=np.float32)
+        options = dict(solid=solid, dt=1., nu=.5, iters=60, mg_cycles=3, vorticity_gain=0.)
+        reference = Fluid(nx, ny, solid=solid)
+        controls = ({}, dict(diffusion_halo=15, diffusion_soa=True),
+                    dict(diffusion_chebyshev=1), dict(tf32="correction"),
+                    dict(tf32="all"))
+        for changes in controls:
+            with self.subTest(**changes):
+                try:
+                    solver = CudaFluid(nx, ny, **options, **changes)._stepper
+                except ValueError as exc:
+                    if "tf32" in changes and "compute capability" in str(exc):
+                        self.skipTest(str(exc))
+                    raise
+                solver.load_state(velocity, pressure)
+                solver.step()
+                advected, diffused, _ = solver.solver_inputs()
+                steps = changes.get("diffusion_chebyshev", options["iters"] // 4)
+                a = options["dt"] * options["nu"]
+                tolerance = 3e-3 if "tf32" in changes else 3e-6
+                for axis in range(2):
+                    rhs = advected[..., axis].astype(np.float64)
+                    current = rhs
+                    for _ in range(steps):
+                        l, r, t, b = reference._neighbors(current, wall=0.0)
+                        current = (rhs + a * (l + r + t + b)) / (1 + 4 * a)
+                    current[solid] = 0
+                    np.testing.assert_allclose(diffused[..., axis], current, rtol=tolerance, atol=tolerance)
 
     def test_tensor_advection_maps_each_output_to_its_own_weights(self):
         nx, ny = 17, 11

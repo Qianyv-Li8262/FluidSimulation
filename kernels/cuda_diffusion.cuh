@@ -75,7 +75,7 @@ __global__ void diffuse_tile(Grid g, const float2* __restrict__ old,
             const int i = g.index(x, y);
             p[slot] = old[i];
             source[slot] = old == rhs ? p[slot] : rhs[i];
-            flags[slot] = g.cells[i];
+            flags[slot] = g.diffusion_flags(i, x, y);
         } else {
             p[slot] = source[slot] = make_float2(0.0f, 0.0f);
             flags[slot] = Solid;

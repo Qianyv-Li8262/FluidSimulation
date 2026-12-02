@@ -65,6 +65,12 @@ struct Grid {
     __device__ int right(int i, int x) const { return x + 1 < nx ? i + 1 : i; }
     __device__ int top(int i, int y) const { return y > 0 ? i - nx : i; }
     __device__ int bottom(int i, int y) const { return y + 1 < ny ? i + nx : i; }
+
+    __device__ uint8_t diffusion_flags(int i, int x, int y) const {
+        // Only the outer domain mirrors velocity. Stored solid velocities are zero.
+        return (cells[i] & Solid) | (x == 0 ? Left : 0) | (x + 1 == nx ? Right : 0)
+             | (y == 0 ? Top : 0) | (y + 1 == ny ? Bottom : 0);
+    }
 };
 
 __device__ float2 add(float2 a, float2 b) { return make_float2(a.x + b.x, a.y + b.y); }
