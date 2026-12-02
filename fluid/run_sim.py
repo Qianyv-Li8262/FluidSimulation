@@ -112,6 +112,8 @@ def parse_args():
                    default="dynamic", help="完整 C++ 物理步的 OpenMP 调度方式")
     w.add_argument("--pressure-tol", type=float, default=None,
                    help="C++ 后端的压力 Poisson 残差无穷范数阈值")
+    w.add_argument("--mg-cycles", type=int, choices=range(1, 61), metavar="1–60",
+                   help="启用 CPU 几何多重网格并指定 V-cycle 数，--iters 仍控制扩散轮数")
     w.add_argument("--omega", type=float, default=1.0,
                    help="逐次超松弛因子；本实现里固体邻点已等效欠松弛，取 >1 会发散")
     w.add_argument("--vcg", type=float, default=0.08,
@@ -134,6 +136,8 @@ def parse_args():
             p.error("--backend cuda 使用独立内核，不接受 CPU 内核配置")
         if args.pressure_tol is not None:
             p.error("--backend cuda 只支持固定轮数；--pressure-tol 需要 CPU C++ 后端")
+        if args.mg_cycles:
+            p.error("--mg-cycles 需要 CPU C++ 后端")
         args.pressure_halo = args.pressure_halo or 3
         args.cuda_pressure_tile_rows = args.cuda_pressure_tile_rows or 8
         if not 1 <= args.iters <= 60:
@@ -145,7 +149,7 @@ def parse_args():
         if args.pressure_halo > 12:
             p.error("CPU 后端的 --pressure-halo 范围为 1–12")
         if args.pressure_kernel is None:
-            args.pressure_kernel = "numpy" if args.cpu_stages == "pressure" else "auto"
+            args.pressure_kernel = "numpy" if args.cpu_stages == "pressure" and not args.mg_cycles else "auto"
         if args.pressure_kernel == "numpy" and args.cpu_stages != "pressure":
             p.error("--cpu-stages diffusion/step 需要 C++ 压力内核")
         if args.threads < 1 or args.tile_rows < 1:
@@ -156,6 +160,10 @@ def parse_args():
             p.error("--pressure-halo 需要 --cpu-stages step")
         if args.pressure_kernel == "numpy" and args.pressure_tol is not None:
             p.error("--pressure-tol 需要 C++ 压力后端")
+        if args.mg_cycles and (args.pressure_kernel == "numpy" or args.pressure_halo != 1):
+            p.error("--mg-cycles 需要 C++ 压力后端，不能与 --pressure-halo > 1 同用")
+        if args.mg_cycles and not 1 <= args.iters <= 60:
+            p.error("--mg-cycles 要求 --iters 为 1–60")
         if args.pressure_kernel not in ("numpy", "auto") and not 1 <= args.iters <= 60:
             p.error("C++ 压力后端的 --iters 范围为 1–60")
     if args.pressure_tol is not None and (not np.isfinite(args.pressure_tol) or args.pressure_tol < 0):
@@ -189,7 +197,7 @@ def select_backend(args):
     try:
         from cpu_solver import CpuDiffusionFluid, CpuPressureFluid, CpuStepFluid
     except ImportError as exc:
-        if not automatic:
+        if not automatic or args.mg_cycles:
             sys.exit(f"无法加载 CPU 扩展 ({exc})。可构建扩展或使用 --pressure-kernel auto。")
         note = "，按 --iters 固定迭代" if args.pressure_tol is not None else ""
         print(f"CPU 扩展不可用 ({exc})，使用 NumPy{note}。", file=sys.stderr)
@@ -204,6 +212,8 @@ def select_backend(args):
         args.pressure_kernel = "rolling"
     solver = {"pressure": CpuPressureFluid, "diffusion": CpuDiffusionFluid, "step": CpuStepFluid}[args.cpu_stages]
     options = {"pressure_kernel": args.pressure_kernel, "pressure_tol": args.pressure_tol}
+    if args.mg_cycles:
+        options["mg_cycles"] = args.mg_cycles
     if args.cpu_stages == "step":
         options.update(threads=args.threads, tile_rows=args.tile_rows, schedule=args.schedule,
                        pressure_halo=args.pressure_halo)
@@ -348,6 +358,9 @@ def main():
         "frames": encode(frames_arr, -wmax, wmax),
     }
 
+    if a.mg_cycles:
+        data["meta"].update(pressure_solver="multigrid", mg_cycles=a.mg_cycles)
+
     web = os.path.join(ROOT, "web")
     dat = os.path.join(ROOT, "data")
     os.makedirs(web, exist_ok=True)
@@ -373,9 +386,13 @@ def main():
         last = f.last_projection
         detail = (f" residual_inf={last.residual_inf:.3g} converged={last.converged}"
                   if last.residual_inf is not None else "")
-        print(f"cpu_stages={a.cpu_stages} pressure={a.pressure_kernel} threads={last.threads} "
-              f"final_step_iters={last.iterations}{detail}")
-        if a.cpu_stages == "step":
+        solver = f"multigrid/{a.pressure_kernel}" if a.mg_cycles else a.pressure_kernel
+        rounds = "cycles" if a.mg_cycles else "iters"
+        print(f"cpu_stages={a.cpu_stages} pressure={solver} threads={last.threads} "
+              f"final_step_{rounds}={last.iterations}{detail}")
+        if a.mg_cycles:
+            print(f"final_step_pressure={last.pressure_ms:.3f} ms")
+        elif a.cpu_stages == "step":
             halo = a.pressure_halo if a.pressure_tol is None and a.iters > 1 else 1
             print(f"pressure_halo={halo} final_step_jacobi={last.jacobi_ms:.3f} ms")
         if a.schedule != "dynamic":
