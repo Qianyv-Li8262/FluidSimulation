@@ -109,12 +109,12 @@ __global__ void diffuse(Grid g, const float2* old, const float2* rhs, float2* ne
         const int y = y0 + offset;
         if (y >= g.ny) continue;
         const int i = g.index(x, y);
-        // Solid velocities started at zero in advection and stay zero in both buffers.
+        // Advection and every diffusion sweep keep solid neighbors at zero velocity.
         const auto flags = g.cells[i];
-        const auto l = old[flags & Left ? i : i - 1];
-        const auto r = old[flags & Right ? i : i + 1];
-        const auto t = old[flags & Top ? i : i - g.nx];
-        const auto b = old[flags & Bottom ? i : i + g.nx];
+        const auto l = old[g.left(i, x)];
+        const auto r = old[g.right(i, x)];
+        const auto t = old[g.top(i, y)];
+        const auto b = old[g.bottom(i, y)];
         const auto sum = add(add(add(l, r), t), b);
         next[i] = flags & Solid ? make_float2(0.0f, 0.0f)
                                 : make_float2(fmaf(a, sum.x, rhs[i].x) * inverse,

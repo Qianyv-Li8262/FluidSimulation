@@ -65,6 +65,26 @@ class ProjectionTest(unittest.TestCase):
         self.assertLess(float(speed.max()), 3.0)
 
 
+class WallFrictionTest(unittest.TestCase):
+    """固体壁面要对流体施加粘性剪切：两块平板夹出的通道里，均匀来流应发展成
+    中间快、近壁慢的 Poiseuille 型剖面（充分发展时中心速度 = 1.5 倍平均速度）。
+    只检查"固体内 u=0"发现不了这个问题：粘性步若对固体邻点取 Neumann，
+    出口剖面会一直是平的。"""
+
+    def test_channel_walls_slow_down_the_flow(self):
+        nx, ny = 120, 24
+        solid = np.zeros((ny, nx), dtype=bool)
+        solid[:2, :] = True
+        solid[-2:, :] = True
+        f = Fluid(nx, ny, solid=solid, dt=1.0, nu=0.5, iters=40, vorticity_gain=0.0)
+        for _ in range(400):
+            f.step()
+        prof = f.u[2:-2, 90]
+        centre, wall = float(prof[prof.size // 2]), float(prof[0])
+        self.assertGreater(centre, 1.25)
+        self.assertLess(wall, 0.5)
+
+
 class InterpolationTest(unittest.TestCase):
     def test_bilinear_is_exact_on_linear_field(self):
         ny, nx = 12, 16
@@ -90,6 +110,22 @@ class StrouhalTest(unittest.TestCase):
 
     def test_too_short_series_returns_zero(self):
         self.assertEqual(run_sim.shed_frequency(np.array([0.0, 1.0, 0.0]), 0.5), 0.0)
+
+    def test_low_amplitude_noise_is_not_a_vortex_street(self):
+        dt = 0.5
+        t = np.arange(0.0, 60.0, dt)
+        rng = np.random.default_rng(3)
+        noise = 0.01 * np.sin(2.0 * np.pi * 2.3 * t) + 0.002 * rng.standard_normal(t.size)
+        self.assertEqual(run_sim.shed_frequency(noise, dt, min_std=0.04), 0.0)
+        street = np.sin(2.0 * np.pi * 0.2 * t)
+        self.assertAlmostEqual(run_sim.shed_frequency(street, dt, min_std=0.04), 0.2, delta=0.01)
+
+    def test_irregular_crossings_are_not_a_vortex_street(self):
+        # 幅值超过门槛但过零间隔混乱：翼型示例的假 St 就属于这一类
+        dt = 0.5
+        rng = np.random.default_rng(5)
+        noise = 0.06 * rng.standard_normal(120)
+        self.assertEqual(run_sim.shed_frequency(noise, dt, min_std=0.04), 0.0)
 
 
 class EncodingTest(unittest.TestCase):

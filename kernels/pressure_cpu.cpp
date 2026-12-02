@@ -274,13 +274,16 @@ private:
                 source + row(std::min(y + 1, height_ - 1) - origin)};
     }
 
+    template <bool SolidDirichlet = false>
     Neighbors neighbors(Rows field, int y, int x) const {
         const auto i = row(y) + x;
         const double old = field.mid[x];
-        return {x > 0 && !solid_[i - 1] ? field.mid[x - 1] : old,
-                x + 1 < width_ && !solid_[i + 1] ? field.mid[x + 1] : old,
-                y > 0 && !solid_[i - width_] ? field.top[x] : old,
-                y + 1 < height_ && !solid_[i + width_] ? field.bottom[x] : old};
+        // The outer domain uses Neumann. Diffusion uses zero velocity on solid faces.
+        const double wall = SolidDirichlet ? 0.0 : old;
+        return {x == 0 ? old : (solid_[i - 1] ? wall : field.mid[x - 1]),
+                x == width_ - 1 ? old : (solid_[i + 1] ? wall : field.mid[x + 1]),
+                y == 0 ? old : (solid_[i - width_] ? wall : field.top[x]),
+                y == height_ - 1 ? old : (solid_[i + width_] ? wall : field.bottom[x])};
     }
 
     void check_field(const Field& field, const char* name) const {
