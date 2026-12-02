@@ -84,6 +84,7 @@ $pybind = python -m pybind11 --cmakedir
 cmake -S kernels -B build/cuda -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_CONFIGURATION=Release -DCMAKE_CUDA_ARCHITECTURES=120 "-Dpybind11_DIR=$pybind" "-DPython_EXECUTABLE=$((Get-Command python).Source)"
 cmake --build build/cuda
 python fluid/run_sim.py --backend cuda --pressure-halo 3 --steps 12
+python fluid/run_sim.py --backend cuda --mg-cycles 3 --cuda-pressure-tile-rows 16
 ```
 
 Linux 下可省略 `-G "NMake Makefiles"`，按显卡填写 CUDA 架构。扩展通过 pybind11 接入。
@@ -94,7 +95,13 @@ CUDA 涡度约束的归一化保护项取 `max(1e-12, 8 * eps_fp32 * abs(u_inf))
 
 CUDA 速度扩散用寄存器保存每线程的一段连续旧行，warp shuffle 交换左右邻点，shared memory 交换相邻 warp 的上下边缘。每批把 `H` 轮 Jacobi 留在片上推进，分批尾部按剩余轮数执行。`--cuda-diffusion-halo 1–15` 设置批深，`--cuda-diffusion-tile-rows 8|16|24|32` 设置核心高度。默认 `H=5`、24 行，`--iters 60` 的 15 轮扩散在 Graph 里分为 3 批。`H>8` 使用两组并排的 warp，扩大输入 tile 的宽度。
 
-`--cuda-diffusion-chebyshev N` 用 N 次 Chebyshev 更新求速度扩散。`--cuda-diffusion-soa` 切换 shared memory 边缘布局。`--cuda-diffusion-cluster` 在支持的设备上用两个 block 交换分布式 shared memory。
+CUDA 对照选项包括 `--cuda-diffusion-chebyshev N`（N 次 Chebyshev 更新求速度扩散）和 `--cuda-pressure-chebyshev-min L`（使用谱区间 `[L, 2]` 的压力多重网格平滑器，要求 `--mg-cycles`）。`--cuda-diffusion-soa` 单独切换 shared memory 边缘布局。`--cuda-diffusion-cluster` 在支持的设备上用两个 block 交换分布式 shared memory。
+
+`--cuda-tf32 coarse` 在 FP32 残差下传后对粗层修正的平滑使用 TF32 MMA。`--cuda-tf32 correction` 用 FP32 计算扩散缺陷和每个压力 V-cycle 的缺陷，再用 TF32 MMA 计算修正场的五点更新。修正量用 FP32 回加。`--cuda-tf32 all` 将当前场直接送进 TF32 MMA，也将平流插值、速度差分和多重网格传递纳入试验。MMA 都用 FP32 累加，要求 CUDA 计算能力 8.0 以上和 `--mg-cycles`。TF32 扩散试验使用常规 shared tile 布局。默认 `--cuda-tf32 off`。
+
+### 多重网格压力求解
+
+`--mg-cycles 3` 将压力阶段切换为 3 个几何 V-cycle。`--backend cuda` 使用 FP32，粗网格校正、插值与平滑都录在同一个 CUDA Graph 中。CPU 用 `--cpu-stages step --mg-cycles 3 --threads 12 --tile-rows 16` 启用 FP64 版本。两端共用粗网格几何和边界系数，使用原来的细网格五点 Poisson 算子。多重网格模式下 `--iters` 仍控制扩散轮数，CUDA 的 Jacobi 时域分块参数 `--pressure-halo` 仅用于普通 Jacobi。回放文件会记录所用的多重网格周期数。
 
 Python 接口 `fluid.cuda_solver.CudaFluid.step()` 异步提交一步。`synchronize()` 等待队列完成，`snapshot()` 返回 FP32 的 `u/v/p` 主机副本。回放时在 GPU 上计算涡度降采样和 RK2 中点速度，在 CPU 上管理示踪粒子轨迹。
 
